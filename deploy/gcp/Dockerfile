@@ -1,15 +1,15 @@
 # Build multi-stage reproductible pour le job privé OpenBDPM (Google Cloud Run Jobs)
-FROM node:22.13-alpine AS builder
+FROM node:24-alpine AS builder
 WORKDIR /app
 
 COPY package.json package-lock.json tsconfig.sync.json ./
-RUN npm ci
+RUN npm ci --legacy-peer-deps
 
 COPY src/shared ./src/shared
 COPY src/sync ./src/sync
-RUN npm run build && npm prune --omit=dev
+RUN npm run build && npm prune --omit=dev --legacy-peer-deps
 
-FROM node:22.13-alpine AS runner
+FROM node:24-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 
