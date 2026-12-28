@@ -1,4 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { LocalSqliteDb } from '../../src/sync/d1-client.js';
@@ -64,6 +65,11 @@ export class MemoryStorage implements ObjectStorage {
 
   async put(key: string, body: Uint8Array, contentType: string): Promise<void> {
     this.map.set(key, { bytes: new Uint8Array(body), contentType });
+  }
+
+  async putFile(key: string, filePath: string, contentType: string): Promise<void> {
+    const buf = await readFile(filePath);
+    this.map.set(key, { bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), contentType });
   }
 
   async get(key: string): Promise<Uint8Array | null> {

@@ -1,14 +1,25 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { parseAllBdpmFiles } from '../shared/bdpm-parsers.js';
+import {
+  parseCompositions,
+  parseCpd,
+  parseDisponibilites,
+  parseGeneriques,
+  parseHasAsmr,
+  parseHasLiens,
+  parseHasSmr,
+  parseInfosImportantes,
+  parseMitm,
+  parsePresentations,
+  parseSpecialites,
+} from '../shared/bdpm-parsers.js';
 import {
   BDPM_DOWNLOAD_PAGE_URL,
   BDPM_SOURCES,
   PARSER_VERSION,
   type BdpmSourceId,
 } from '../shared/constants.js';
-import { sha256Bytes, sha256Hex } from '../shared/hash.js';
 import { normalizeText, tokenize } from '../shared/normalize.js';
 import type {
   ExportArtifact,
@@ -18,6 +29,7 @@ import type {
   ParsedDataset,
   SourceFileMetadata,
 } from '../shared/types.js';
+import { sha256NodeBytes, sha256NodeText } from './crypto-node.js';
 import type { SqlParam, SqlStatement, SyncDb } from './d1-client.js';
 import {
   extractFilenameFromDisposition,
@@ -25,9 +37,9 @@ import {
   safeFetchBdpm,
   type DiscoveredResource,
 } from './discovery.js';
-import { generateAndUploadExports, type GeneratedExports } from './exports.js';
+import { generateAndUploadExports, type GeneratedExports, type SourceLoader } from './exports.js';
 import type { ObjectStorage } from './storage.js';
-import { validateDataset, type ValidationAnomaly } from './validation.js';
+import type { ValidationAnomaly } from './validation.js';
 
 export type SyncStatus =
   | 'completed'
@@ -94,17 +106,19 @@ interface ChangeEntry {
 }
 
 const LOCK_NAME = 'bdpm_sync_main';
+const TABLE_PLAN_COUNT = 12;
+
+const MINIMUM_EXPECTED_ROWS: Partial<Record<BdpmSourceId, number>> = {
+  specialites: 1000,
+  presentations: 1000,
+  compositions: 1000,
+};
 
 function utcDay(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
 
-async function acquireLock(
-  db: SyncDb,
-  ownerId: string,
-  now: Date,
-  ttlMs: number
-): Promise<boolean> {
+async function acquireLock(db: SyncDb, ownerId: string, now: Date, ttlMs: number): Promise<boolean> {
   const nowIso = now.toISOString();
   const expiresIso = new Date(now.getTime() + ttlMs).toISOString();
   const existing = await db.query<{ owner_id: string; expires_at: string }>(
@@ -128,10 +142,7 @@ async function acquireLock(
 }
 
 async function releaseLock(db: SyncDb, ownerId: string): Promise<void> {
-  await db.execute('DELETE FROM sync_locks WHERE lock_name = ? AND owner_id = ?', [
-    LOCK_NAME,
-    ownerId,
-  ]);
+  await db.execute('DELETE FROM sync_locks WHERE lock_name = ? AND owner_id = ?', [LOCK_NAME, ownerId]);
 }
 
 async function getDailyUsage(db: SyncDb, day: string): Promise<{ written: number; read: number }> {
@@ -139,10 +150,7 @@ async function getDailyUsage(db: SyncDb, day: string): Promise<{ written: number
     'SELECT rows_written, rows_read FROM d1_usage_daily WHERE day = ?',
     [day]
   );
-  return {
-    written: rows[0]?.rows_written ?? 0,
-    read: rows[0]?.rows_read ?? 0,
-  };
+  return { written: rows[0]?.rows_written ?? 0, read: rows[0]?.rows_read ?? 0 };
 }
 
 async function addDailyUsage(
@@ -162,6 +170,33 @@ async function addDailyUsage(
        updated_at = excluded.updated_at`,
     [day, deltaWritten, deltaRead, nowIso]
   );
+}
+
+function parseSingleSource<K extends keyof ParsedDataset>(sourceId: K, bytes: Uint8Array): ParsedDataset[K] {
+  switch (sourceId) {
+    case 'specialites': return parseSpecialites(bytes) as ParsedDataset[K];
+    case 'presentations': return parsePresentations(bytes) as ParsedDataset[K];
+    case 'compositions': return parseCompositions(bytes) as ParsedDataset[K];
+    case 'has_smr': return parseHasSmr(bytes) as ParsedDataset[K];
+    case 'has_asmr': return parseHasAsmr(bytes) as ParsedDataset[K];
+    case 'has_liens': return parseHasLiens(bytes) as ParsedDataset[K];
+    case 'generiques': return parseGeneriques(bytes) as ParsedDataset[K];
+    case 'cpd': return parseCpd(bytes) as ParsedDataset[K];
+    case 'disponibilites': return parseDisponibilites(bytes) as ParsedDataset[K];
+    case 'mitm': return parseMitm(bytes) as ParsedDataset[K];
+    case 'infos_importantes': return parseInfosImportantes(bytes) as ParsedDataset[K];
+  }
+}
+
+function createSourceLoader(storage: ObjectStorage, snapshot: SnapshotPayload): SourceLoader {
+  const byId = new Map(snapshot.sources.map((s) => [s.sourceId, s]));
+  return async <K extends keyof ParsedDataset>(sourceId: K): Promise<ParsedDataset[K]> => {
+    const meta = byId.get(sourceId);
+    if (!meta) throw new Error(`Source absente du snapshot : ${sourceId}`);
+    const bytes = await storage.get(meta.r2Key);
+    if (!bytes) throw new Error(`Objet brut figé manquant dans R2 : ${meta.r2Key}`);
+    return parseSingleSource(sourceId, bytes);
+  };
 }
 
 interface TableRowDef {
@@ -184,548 +219,538 @@ interface TableSyncPlan {
   readonly writeFactor: number;
 }
 
-/** Construit les 11 tables MVCC à partir du jeu de données parsé. */
-function buildTablePlans(
-  dataset: ParsedDataset,
-  sources: SourceFileMetadata[]
-): TableSyncPlan[] {
-  const officialDateBySource = new Map<BdpmSourceId, string | null>(
-    sources.map((s) => [s.sourceId, s.officialDate])
-  );
-  const validCisSet = new Set(dataset.specialites.rows.map((r) => r.cis));
-
-  // Regroupements par CIS pour construire les fiches complètes.
-  const presByCis = new Map<string, number>();
-  for (const p of dataset.presentations.rows) {
-    presByCis.set(p.cis, (presByCis.get(p.cis) ?? 0) + 1);
-  }
-
-  const compoByCis = new Map<string, typeof dataset.compositions.rows>();
-  const subIndexMap = new Map<string, {
-    cis: string; codeSubstance: string; nature: string;
-    denomination: string; dosageSample: string | null; referenceSample: string | null;
-  }>();
-  for (const c of dataset.compositions.rows) {
-    const list = compoByCis.get(c.cis) ?? [];
-    list.push(c);
-    compoByCis.set(c.cis, list);
-
-    const subKey = `${c.cis}\x1f${c.codeSubstance}\x1f${c.nature}`;
-    if (!subIndexMap.has(subKey)) {
-      subIndexMap.set(subKey, {
-        cis: c.cis,
-        codeSubstance: c.codeSubstance,
-        nature: c.nature,
-        denomination: c.denominationSubstance,
-        dosageSample: c.dosage,
-        referenceSample: c.referenceDosage,
-      });
-    }
-  }
-
-  const cpdByCis = new Map<string, string[]>();
-  for (const r of dataset.cpd.rows) {
-    const list = cpdByCis.get(r.cis) ?? [];
-    list.push(r.condition);
-    cpdByCis.set(r.cis, list);
-  }
-
-  const generByCis = new Map<string, typeof dataset.generiques.rows[number]>();
-  for (const r of dataset.generiques.rows) {
-    if (!generByCis.has(r.cis)) generByCis.set(r.cis, r);
-  }
-
-  const mitmByCis = new Map<string, typeof dataset.mitm.rows[number]>();
-  for (const r of dataset.mitm.rows) {
-    mitmByCis.set(r.cis, r);
-  }
-
-  const ruptureCis = new Set<string>();
-  const tensionCis = new Set<string>();
-  for (const r of dataset.disponibilites.rows) {
-    if (r.codeStatut === '1') ruptureCis.add(r.cis);
-    if (r.codeStatut === '2') tensionCis.add(r.cis);
-  }
-
-  // Groupement HAS par (cis, codeDossierHas)
-  const linksByDossier = new Map<string, string[]>();
-  for (const l of dataset.has_liens.rows) {
-    const list = linksByDossier.get(l.codeDossierHas) ?? [];
-    list.push(l.url);
-    linksByDossier.set(l.codeDossierHas, list);
-  }
-
-  const avisMap = new Map<string, {
-    cis: string;
-    codeDossierHas: string;
-    smr: HasEvaluationEntry[];
-    asmr: HasEvaluationEntry[];
-    lastDate: string | null;
-  }>();
-  const evalDossiers = new Set<string>();
-
-  for (const s of dataset.has_smr.rows) {
-    evalDossiers.add(s.codeDossierHas);
-    const k = `${s.cis}\x1f${s.codeDossierHas}`;
-    const entry = avisMap.get(k) ?? { cis: s.cis, codeDossierHas: s.codeDossierHas, smr: [], asmr: [], lastDate: null };
-    entry.smr.push({ motifEvaluation: s.motifEvaluation, dateAvis: s.dateAvis, valeur: s.valeur, libelle: s.libelle });
-    if (s.dateAvis && (!entry.lastDate || s.dateAvis > entry.lastDate)) entry.lastDate = s.dateAvis;
-    avisMap.set(k, entry);
-  }
-  for (const a of dataset.has_asmr.rows) {
-    evalDossiers.add(a.codeDossierHas);
-    const k = `${a.cis}\x1f${a.codeDossierHas}`;
-    const entry = avisMap.get(k) ?? { cis: a.cis, codeDossierHas: a.codeDossierHas, smr: [], asmr: [], lastDate: null };
-    entry.asmr.push({ motifEvaluation: a.motifEvaluation, dateAvis: a.dateAvis, valeur: a.valeur, libelle: a.libelle });
-    if (a.dateAvis && (!entry.lastDate || a.dateAvis > entry.lastDate)) entry.lastDate = a.dateAvis;
-    avisMap.set(k, entry);
-  }
-
-  // Termes de recherche bornés (>= 3 caractères alpha) + index inversé (token, cis)
-  const termTypes = new Map<string, number>(); // bitmask: 1=name, 2=substance
-  const tokenKinds = new Map<string, { token: string; cis: string; kind: number }>();
-  for (const s of dataset.specialites.rows) {
-    for (const t of tokenize(s.denomination)) {
-      if (t.length >= 3 && !/^\d+$/.test(t)) {
-        termTypes.set(t, (termTypes.get(t) ?? 0) | 1);
-        const tk = `${t}\x1f${s.cis}`;
-        const prev = tokenKinds.get(tk);
-        if (prev) prev.kind |= 1;
-        else tokenKinds.set(tk, { token: t, cis: s.cis, kind: 1 });
+/**
+ * Construit une seule table MVCC en ne chargeant depuis R2 que les fichiers requis.
+ * Permet de rester confortablement sous 512 Mio de RAM sur Cloud Run Jobs.
+ */
+async function buildTablePlanAt(
+  index: number,
+  loadSource: SourceLoader,
+  validCisSet: Set<string>,
+  officialDateBySource: Map<BdpmSourceId, string | null>
+): Promise<TableSyncPlan> {
+  switch (index) {
+    case 0: {
+      const presByCis = new Map<string, number>();
+      for (const p of (await loadSource('presentations')).rows) {
+        presByCis.set(p.cis, (presByCis.get(p.cis) ?? 0) + 1);
       }
-    }
-  }
-  for (const c of dataset.compositions.rows) {
-    const cisIsValid = validCisSet.has(c.cis);
-    for (const t of tokenize(c.denominationSubstance)) {
-      if (t.length >= 3 && !/^\d+$/.test(t)) {
-        termTypes.set(t, (termTypes.get(t) ?? 0) | 2);
-        if (cisIsValid) {
-          const tk = `${t}\x1f${c.cis}`;
-          const prev = tokenKinds.get(tk);
-          if (prev) prev.kind |= 2;
-          else tokenKinds.set(tk, { token: t, cis: c.cis, kind: 2 });
+      const cpdByCis = new Map<string, string[]>();
+      for (const r of (await loadSource('cpd')).rows) {
+        const list = cpdByCis.get(r.cis) ?? [];
+        list.push(r.condition);
+        cpdByCis.set(r.cis, list);
+      }
+      const generByCis = new Map<string, { groupeId: string; libelleGroupe: string; typeCode: string; typeLibelle: string; ordreTri: string }>();
+      for (const r of (await loadSource('generiques')).rows) {
+        if (!generByCis.has(r.cis)) {
+          generByCis.set(r.cis, {
+            groupeId: r.groupeId,
+            libelleGroupe: r.libelleGroupe,
+            typeCode: r.typeCode,
+            typeLibelle: r.typeLibelle,
+            ordreTri: r.ordreTri,
+          });
         }
       }
-    }
-  }
+      const mitmByCis = new Map<string, { codeAtc: string | null; titulaire: string | null; exploitant: string | null; datePublication: string | null; urlBdpm: string | null }>();
+      for (const r of (await loadSource('mitm')).rows) {
+        mitmByCis.set(r.cis, {
+          codeAtc: r.codeAtc,
+          titulaire: r.titulaire,
+          exploitant: r.exploitant,
+          datePublication: r.datePublication,
+          urlBdpm: r.urlBdpm,
+        });
+      }
+      const ruptureCis = new Set<string>();
+      const tensionCis = new Set<string>();
+      for (const r of (await loadSource('disponibilites')).rows) {
+        if (r.codeStatut === '1') ruptureCis.add(r.cis);
+        if (r.codeStatut === '2') tensionCis.add(r.cis);
+      }
+      const compoByCis = new Map<string, MedicamentDetail['compositions'][number][]>();
+      for (const c of (await loadSource('compositions')).rows) {
+        const list = compoByCis.get(c.cis) ?? [];
+        list.push({
+          elementPharmaceutique: c.elementPharmaceutique,
+          codeSubstance: c.codeSubstance,
+          denominationSubstance: c.denominationSubstance,
+          dosage: c.dosage,
+          referenceDosage: c.referenceDosage,
+          nature: c.nature,
+          numeroLiaison: c.numeroLiaison,
+        });
+        compoByCis.set(c.cis, list);
+      }
+      const specs = (await loadSource('specialites')).rows;
+      const ficheRows: TableRowDef[] = specs.map((s) => {
+        const compos = compoByCis.get(s.cis) ?? [];
+        const activeSubstances = Array.from(
+          new Set(compos.filter((c) => c.nature === 'SA').map((c) => c.denominationSubstance))
+        );
+        const gen = generByCis.get(s.cis) ?? null;
+        const mitm = mitmByCis.get(s.cis) ?? null;
+        const cpd = cpdByCis.get(s.cis) ?? [];
+        const commercialisee =
+          s.etatCommercialisation.toLowerCase().includes('commercialis') &&
+          !s.etatCommercialisation.toLowerCase().includes('non commercialis');
 
-  const ficheRows: TableRowDef[] = dataset.specialites.rows.map((s) => {
-    const compos = compoByCis.get(s.cis) ?? [];
-    const activeSubstances = Array.from(
-      new Set(compos.filter((c) => c.nature === 'SA').map((c) => c.denominationSubstance))
-    );
-    const gen = generByCis.get(s.cis) ?? null;
-    const mitm = mitmByCis.get(s.cis) ?? null;
-    const cpd = cpdByCis.get(s.cis) ?? [];
-    const commercialisee = s.etatCommercialisation.toLowerCase().includes('commercialis') &&
-      !s.etatCommercialisation.toLowerCase().includes('non commercialis');
+        const summary: MedicamentSummary = {
+          cis: s.cis,
+          denomination: s.denomination,
+          formePharmaceutique: s.formePharmaceutique,
+          voiesAdministration: s.voiesAdministration,
+          etatCommercialisation: s.etatCommercialisation,
+          statutAmm: s.statutAmm,
+          surveillanceRenforcee: s.surveillanceRenforcee,
+          estGenerique: gen !== null,
+          estMitm: mitm !== null,
+          codeAtc: mitm?.codeAtc ?? null,
+          ruptureEnCours: ruptureCis.has(s.cis),
+          tensionEnCours: tensionCis.has(s.cis),
+          substancesActives: activeSubstances,
+          nbPresentations: presByCis.get(s.cis) ?? 0,
+        };
+        const detail: MedicamentDetail = {
+          ...summary,
+          typeProcedureAmm: s.typeProcedureAmm,
+          dateAmm: s.dateAmm,
+          statutBdm: s.statutBdm,
+          numeroAutorisationEuropeenne: s.numeroAutorisationEuropeenne,
+          titulaires: s.titulaires,
+          compositions: compos,
+          conditionsPrescriptionDelivrance: cpd,
+          groupeGenerique: gen,
+          mitm,
+        };
+        const summaryJson = JSON.stringify(summary);
+        const detailJson = JSON.stringify(detail);
+        const hash = sha256NodeText(detailJson).slice(0, 32);
 
-    const summary: MedicamentSummary = {
-      cis: s.cis,
-      denomination: s.denomination,
-      formePharmaceutique: s.formePharmaceutique,
-      voiesAdministration: s.voiesAdministration,
-      etatCommercialisation: s.etatCommercialisation,
-      statutAmm: s.statutAmm,
-      surveillanceRenforcee: s.surveillanceRenforcee,
-      estGenerique: gen !== null,
-      estMitm: mitm !== null,
-      codeAtc: mitm?.codeAtc ?? null,
-      ruptureEnCours: ruptureCis.has(s.cis),
-      tensionEnCours: tensionCis.has(s.cis),
-      substancesActives: activeSubstances,
-      nbPresentations: presByCis.get(s.cis) ?? 0,
-    };
-
-    const detail: MedicamentDetail = {
-      ...summary,
-      typeProcedureAmm: s.typeProcedureAmm,
-      dateAmm: s.dateAmm,
-      statutBdm: s.statutBdm,
-      numeroAutorisationEuropeenne: s.numeroAutorisationEuropeenne,
-      titulaires: s.titulaires,
-      compositions: compos.map((c) => ({
-        elementPharmaceutique: c.elementPharmaceutique,
-        codeSubstance: c.codeSubstance,
-        denominationSubstance: c.denominationSubstance,
-        dosage: c.dosage,
-        referenceDosage: c.referenceDosage,
-        nature: c.nature,
-        numeroLiaison: c.numeroLiaison,
-      })),
-      conditionsPrescriptionDelivrance: cpd,
-      groupeGenerique: gen
-        ? {
-            groupeId: gen.groupeId,
-            libelleGroupe: gen.libelleGroupe,
-            typeCode: gen.typeCode,
-            typeLibelle: gen.typeLibelle,
-            ordreTri: gen.ordreTri,
-          }
-        : null,
-      mitm: mitm
-        ? {
-            codeAtc: mitm.codeAtc,
-            titulaire: mitm.titulaire,
-            exploitant: mitm.exploitant,
-            datePublication: mitm.datePublication,
-            urlBdpm: mitm.urlBdpm,
-          }
-        : null,
-    };
-
-    const summaryJson = JSON.stringify(summary);
-    const detailJson = JSON.stringify(detail);
-    const hash = sha256Hex(detailJson).slice(0, 32);
-
-    return {
-      pkValues: [s.cis],
-      pkKey: s.cis,
-      hash,
-      insertValues: [
-        s.cis, s.denomination, normalizeText(s.denomination), s.formePharmaceutique,
-        normalizeText(s.formePharmaceutique), s.statutAmm, s.typeProcedureAmm,
-        s.etatCommercialisation, commercialisee ? 1 : 0, s.dateAmm, s.statutBdm,
-        s.numeroAutorisationEuropeenne, s.titulaires.join('; '), s.surveillanceRenforcee ? 1 : 0,
-        gen ? 1 : 0, ruptureCis.has(s.cis) ? 1 : 0, tensionCis.has(s.cis) ? 1 : 0,
-        mitm ? 1 : 0, mitm?.codeAtc ?? null, gen?.groupeId ?? null,
-        summaryJson, detailJson,
-      ],
-      cisForChange: s.cis,
-      entityId: s.cis,
-      officialDate: officialDateBySource.get('specialites') ?? null,
-      changeSummary: { denomination: s.denomination, etatCommercialisation: s.etatCommercialisation },
-    };
-  });
-
-  const presRows: TableRowDef[] = dataset.presentations.rows.map((p) => {
-    const commercialisee =
-      p.etatCommercialisation.toLowerCase().includes('déclaration de commercialisation') &&
-      !p.etatCommercialisation.toLowerCase().includes('arrêt');
-    const remboursee = p.tauxRemboursement.length > 0;
-    const tauxJson = JSON.stringify(p.tauxRemboursement);
-    const hash = sha256Hex(JSON.stringify(p)).slice(0, 32);
-    return {
-      pkValues: [p.cip13],
-      pkKey: p.cip13,
-      hash,
-      insertValues: [
-        p.cip13, p.cip7, p.cis, p.libelle, p.statutAdministratif, p.etatCommercialisation,
-        commercialisee ? 1 : 0, p.dateDeclarationCommercialisation, p.agrementCollectivites,
-        p.tauxRemboursementBrut, tauxJson, remboursee ? 1 : 0,
-        p.prixMedicamentEuro, p.prixPublicEuro, p.honorairesDispensationEuro,
-        p.indicationsRemboursement, validCisSet.has(p.cis) ? 0 : 1,
-      ],
-      cisForChange: p.cis,
-      entityId: p.cip13,
-      officialDate: officialDateBySource.get('presentations') ?? null,
-      changeSummary: { cip13: p.cip13, libelle: p.libelle, prixPublicEuro: p.prixPublicEuro },
-    };
-  });
-
-  const subRows: TableRowDef[] = Array.from(subIndexMap.values()).map((sub) => {
-    const payload = [sub.denomination, sub.dosageSample ?? '', sub.referenceSample ?? ''].join('\x1f');
-    return {
-      pkValues: [sub.cis, sub.codeSubstance, sub.nature],
-      pkKey: `${sub.cis}\x1f${sub.codeSubstance}\x1f${sub.nature}`,
-      hash: sha256Hex(payload).slice(0, 32),
-      insertValues: [
-        sub.cis, sub.codeSubstance, sub.nature, sub.denomination,
-        normalizeText(sub.denomination), sub.dosageSample, sub.referenceSample,
-        validCisSet.has(sub.cis) ? 0 : 1,
-      ],
-      cisForChange: sub.cis,
-      entityId: `${sub.cis}:${sub.codeSubstance}:${sub.nature}`,
-      officialDate: officialDateBySource.get('compositions') ?? null,
-      changeSummary: { substance: sub.denomination, nature: sub.nature },
-    };
-  });
-
-  const voieSeen = new Set<string>();
-  const voieRows: TableRowDef[] = [];
-  for (const s of dataset.specialites.rows) {
-    for (const v of s.voiesAdministration) {
-      const vn = normalizeText(v);
-      if (!vn) continue;
-      const pkKey = `${s.cis}\x1f${vn}`;
-      if (voieSeen.has(pkKey)) continue;
-      voieSeen.add(pkKey);
-      voieRows.push({
-        pkValues: [s.cis, vn],
-        pkKey,
-        hash: sha256Hex(v).slice(0, 32),
-        insertValues: [s.cis, vn, v],
-        cisForChange: s.cis,
-        entityId: `${s.cis}:${vn}`,
-        officialDate: officialDateBySource.get('specialites') ?? null,
-        changeSummary: { voie: v },
+        return {
+          pkValues: [s.cis],
+          pkKey: s.cis,
+          hash,
+          insertValues: [
+            s.cis, s.denomination, normalizeText(s.denomination), s.formePharmaceutique,
+            normalizeText(s.formePharmaceutique), s.statutAmm, s.typeProcedureAmm,
+            s.etatCommercialisation, commercialisee ? 1 : 0, s.dateAmm, s.statutBdm,
+            s.numeroAutorisationEuropeenne, s.titulaires.join('; '), s.surveillanceRenforcee ? 1 : 0,
+            gen ? 1 : 0, ruptureCis.has(s.cis) ? 1 : 0, tensionCis.has(s.cis) ? 1 : 0,
+            mitm ? 1 : 0, mitm?.codeAtc ?? null, gen?.groupeId ?? null,
+            summaryJson, detailJson,
+          ],
+          cisForChange: s.cis,
+          entityId: s.cis,
+          officialDate: officialDateBySource.get('specialites') ?? null,
+          changeSummary: { denomination: s.denomination, etatCommercialisation: s.etatCommercialisation },
+        };
       });
+
+      return {
+        table: 'medicament_fiches',
+        entityType: 'medicament',
+        pkCols: ['cis'],
+        insertCols: [
+          'cis', 'denomination', 'denomination_norm', 'forme', 'forme_norm',
+          'statut_amm', 'type_procedure', 'etat_commercialisation', 'commercialisee',
+          'date_amm', 'statut_bdm', 'numero_eur', 'titulaires', 'surveillance_renforcee',
+          'has_generique', 'has_rupture', 'has_tension', 'is_mitm', 'code_atc',
+          'groupe_generique_id', 'summary_json', 'detail_json',
+        ],
+        rows: ficheRows,
+        writeFactor: 2,
+      };
     }
+
+    case 1: {
+      const rows = (await loadSource('presentations')).rows.map((p): TableRowDef => {
+        const commercialisee =
+          p.etatCommercialisation.toLowerCase().includes('déclaration de commercialisation') &&
+          !p.etatCommercialisation.toLowerCase().includes('arrêt');
+        const remboursee = p.tauxRemboursement.length > 0;
+        const tauxJson = JSON.stringify(p.tauxRemboursement);
+        return {
+          pkValues: [p.cip13],
+          pkKey: p.cip13,
+          hash: sha256NodeText(JSON.stringify(p)).slice(0, 32),
+          insertValues: [
+            p.cip13, p.cip7, p.cis, p.libelle, p.statutAdministratif, p.etatCommercialisation,
+            commercialisee ? 1 : 0, p.dateDeclarationCommercialisation, p.agrementCollectivites,
+            p.tauxRemboursementBrut, tauxJson, remboursee ? 1 : 0,
+            p.prixMedicamentEuro, p.prixPublicEuro, p.honorairesDispensationEuro,
+            p.indicationsRemboursement, validCisSet.has(p.cis) ? 0 : 1,
+          ],
+          cisForChange: p.cis,
+          entityId: p.cip13,
+          officialDate: officialDateBySource.get('presentations') ?? null,
+          changeSummary: { cip13: p.cip13, libelle: p.libelle, prixPublicEuro: p.prixPublicEuro },
+        };
+      });
+      return {
+        table: 'presentations',
+        entityType: 'presentation',
+        pkCols: ['cip13'],
+        insertCols: [
+          'cip13', 'cip7', 'cis', 'libelle', 'statut_administratif', 'etat_commercialisation',
+          'commercialisee', 'date_declaration', 'agrement_collectivites',
+          'taux_remboursement_raw', 'taux_remboursement_json', 'remboursee',
+          'prix_ht', 'prix_public', 'honoraires', 'indications_remboursement', 'orphan_cis',
+        ],
+        rows,
+        writeFactor: 3,
+      };
+    }
+
+    case 2: {
+      const subIndexMap = new Map<string, {
+        cis: string; codeSubstance: string; nature: string;
+        denomination: string; dosageSample: string | null; referenceSample: string | null;
+      }>();
+      for (const c of (await loadSource('compositions')).rows) {
+        const subKey = `${c.cis}\x1f${c.codeSubstance}\x1f${c.nature}`;
+        if (!subIndexMap.has(subKey)) {
+          subIndexMap.set(subKey, {
+            cis: c.cis,
+            codeSubstance: c.codeSubstance,
+            nature: c.nature,
+            denomination: c.denominationSubstance,
+            dosageSample: c.dosage,
+            referenceSample: c.referenceDosage,
+          });
+        }
+      }
+      const rows: TableRowDef[] = Array.from(subIndexMap.values()).map((sub) => ({
+        pkValues: [sub.cis, sub.codeSubstance, sub.nature],
+        pkKey: `${sub.cis}\x1f${sub.codeSubstance}\x1f${sub.nature}`,
+        hash: sha256NodeText([sub.denomination, sub.dosageSample ?? '', sub.referenceSample ?? ''].join('\x1f')).slice(0, 32),
+        insertValues: [
+          sub.cis, sub.codeSubstance, sub.nature, sub.denomination,
+          normalizeText(sub.denomination), sub.dosageSample, sub.referenceSample,
+          validCisSet.has(sub.cis) ? 0 : 1,
+        ],
+        cisForChange: sub.cis,
+        entityId: `${sub.cis}:${sub.codeSubstance}:${sub.nature}`,
+        officialDate: officialDateBySource.get('compositions') ?? null,
+        changeSummary: { substance: sub.denomination, nature: sub.nature },
+      }));
+      return {
+        table: 'medicament_substances',
+        entityType: 'substance',
+        pkCols: ['cis', 'code_substance', 'nature'],
+        insertCols: ['cis', 'code_substance', 'nature', 'denomination', 'denomination_norm', 'dosage_sample', 'reference_sample', 'orphan_cis'],
+        rows,
+        writeFactor: 2,
+      };
+    }
+
+    case 3: {
+      const voieSeen = new Set<string>();
+      const rows: TableRowDef[] = [];
+      for (const s of (await loadSource('specialites')).rows) {
+        for (const v of s.voiesAdministration) {
+          const vn = normalizeText(v);
+          if (!vn) continue;
+          const pkKey = `${s.cis}\x1f${vn}`;
+          if (voieSeen.has(pkKey)) continue;
+          voieSeen.add(pkKey);
+          rows.push({
+            pkValues: [s.cis, vn],
+            pkKey,
+            hash: sha256NodeText(v).slice(0, 32),
+            insertValues: [s.cis, vn, v],
+            cisForChange: s.cis,
+            entityId: `${s.cis}:${vn}`,
+            officialDate: officialDateBySource.get('specialites') ?? null,
+            changeSummary: { voie: v },
+          });
+        }
+      }
+      return {
+        table: 'medicament_voies',
+        entityType: 'voie',
+        pkCols: ['cis', 'voie_norm'],
+        insertCols: ['cis', 'voie_norm', 'voie_label'],
+        rows,
+        writeFactor: 2,
+      };
+    }
+
+    case 4: {
+      const rows = (await loadSource('disponibilites')).rows.map((d): TableRowDef => ({
+        pkValues: [d.rowKey],
+        pkKey: d.rowKey,
+        hash: d.rowKey,
+        insertValues: [
+          d.rowKey, d.cis, d.cip13, d.portee, d.codeStatut, d.libelleStatut,
+          d.dateDebut, d.dateMiseAJour, d.dateRemiseDisposition, d.urlAnsm,
+          validCisSet.has(d.cis) ? 0 : 1,
+        ],
+        cisForChange: d.cis,
+        entityId: d.cip13 ?? d.cis,
+        officialDate: d.dateMiseAJour ?? officialDateBySource.get('disponibilites') ?? null,
+        changeSummary: { codeStatut: d.codeStatut, libelleStatut: d.libelleStatut, cip13: d.cip13 },
+      }));
+      return {
+        table: 'disponibilites',
+        entityType: 'disponibilite',
+        pkCols: ['row_key'],
+        insertCols: ['row_key', 'cis', 'cip13', 'portee', 'code_statut', 'libelle_statut', 'date_debut', 'date_maj', 'date_remise_dispo', 'url_ansm', 'orphan_cis'],
+        rows,
+        writeFactor: 2,
+      };
+    }
+
+    case 5: {
+      const rows = (await loadSource('generiques')).rows.map((g): TableRowDef => ({
+        pkValues: [g.groupeId, g.cis, g.typeCode, g.ordreTri],
+        pkKey: `${g.groupeId}\x1f${g.cis}\x1f${g.typeCode}\x1f${g.ordreTri}`,
+        hash: sha256NodeText(JSON.stringify(g)).slice(0, 32),
+        insertValues: [
+          g.groupeId, g.cis, g.typeCode, g.ordreTri, g.libelleGroupe,
+          normalizeText(g.libelleGroupe), g.typeLibelle, validCisSet.has(g.cis) ? 0 : 1,
+        ],
+        cisForChange: g.cis,
+        entityId: `${g.groupeId}:${g.cis}`,
+        officialDate: officialDateBySource.get('generiques') ?? null,
+        changeSummary: { groupeId: g.groupeId, typeLibelle: g.typeLibelle },
+      }));
+      return {
+        table: 'generiques',
+        entityType: 'generique',
+        pkCols: ['groupe_id', 'cis', 'type_generique', 'ordre_tri'],
+        insertCols: ['groupe_id', 'cis', 'type_generique', 'ordre_tri', 'groupe_libelle', 'groupe_libelle_norm', 'type_libelle', 'orphan_cis'],
+        rows,
+        writeFactor: 2,
+      };
+    }
+
+    case 6: {
+      const linksByDossier = new Map<string, string[]>();
+      for (const l of (await loadSource('has_liens')).rows) {
+        const list = linksByDossier.get(l.codeDossierHas) ?? [];
+        list.push(l.url);
+        linksByDossier.set(l.codeDossierHas, list);
+      }
+      const avisMap = new Map<string, { cis: string; codeDossierHas: string; smr: HasEvaluationEntry[]; asmr: HasEvaluationEntry[]; lastDate: string | null }>();
+      for (const s of (await loadSource('has_smr')).rows) {
+        const k = `${s.cis}\x1f${s.codeDossierHas}`;
+        const entry = avisMap.get(k) ?? { cis: s.cis, codeDossierHas: s.codeDossierHas, smr: [], asmr: [], lastDate: null };
+        entry.smr.push({ motifEvaluation: s.motifEvaluation, dateAvis: s.dateAvis, valeur: s.valeur, libelle: s.libelle });
+        if (s.dateAvis && (!entry.lastDate || s.dateAvis > entry.lastDate)) entry.lastDate = s.dateAvis;
+        avisMap.set(k, entry);
+      }
+      for (const a of (await loadSource('has_asmr')).rows) {
+        const k = `${a.cis}\x1f${a.codeDossierHas}`;
+        const entry = avisMap.get(k) ?? { cis: a.cis, codeDossierHas: a.codeDossierHas, smr: [], asmr: [], lastDate: null };
+        entry.asmr.push({ motifEvaluation: a.motifEvaluation, dateAvis: a.dateAvis, valeur: a.valeur, libelle: a.libelle });
+        if (a.dateAvis && (!entry.lastDate || a.dateAvis > entry.lastDate)) entry.lastDate = a.dateAvis;
+        avisMap.set(k, entry);
+      }
+      const rows: TableRowDef[] = Array.from(avisMap.values()).map((a) => {
+        const liens = linksByDossier.get(a.codeDossierHas) ?? [];
+        const smrJson = JSON.stringify(a.smr);
+        const asmrJson = JSON.stringify(a.asmr);
+        const liensJson = JSON.stringify(liens);
+        return {
+          pkValues: [a.cis, a.codeDossierHas],
+          pkKey: `${a.cis}\x1f${a.codeDossierHas}`,
+          hash: sha256NodeText(`${smrJson}|${asmrJson}|${liensJson}`).slice(0, 32),
+          insertValues: [a.cis, a.codeDossierHas, smrJson, asmrJson, liensJson, a.lastDate, validCisSet.has(a.cis) ? 0 : 1],
+          cisForChange: a.cis,
+          entityId: `${a.cis}:${a.codeDossierHas}`,
+          officialDate: a.lastDate ?? officialDateBySource.get('has_smr') ?? null,
+          changeSummary: { codeDossierHas: a.codeDossierHas, nbSmr: a.smr.length, nbAsmr: a.asmr.length },
+        };
+      });
+      return {
+        table: 'avis_has',
+        entityType: 'avis_has',
+        pkCols: ['cis', 'code_dossier_has'],
+        insertCols: ['cis', 'code_dossier_has', 'smr_json', 'asmr_json', 'liens_ct_json', 'last_date_avis', 'orphan_cis'],
+        rows,
+        writeFactor: 2,
+      };
+    }
+
+    case 7: {
+      const evalDossiers = new Set<string>();
+      for (const s of (await loadSource('has_smr')).rows) evalDossiers.add(s.codeDossierHas);
+      for (const a of (await loadSource('has_asmr')).rows) evalDossiers.add(a.codeDossierHas);
+      const linksByDossier = new Map<string, string[]>();
+      for (const l of (await loadSource('has_liens')).rows) {
+        if (evalDossiers.has(l.codeDossierHas)) continue;
+        const list = linksByDossier.get(l.codeDossierHas) ?? [];
+        list.push(l.url);
+        linksByDossier.set(l.codeDossierHas, list);
+      }
+      const rows: TableRowDef[] = Array.from(linksByDossier.entries()).map(([dossier, urls]) => {
+        const liensJson = JSON.stringify(urls);
+        return {
+          pkValues: [dossier],
+          pkKey: dossier,
+          hash: sha256NodeText(liensJson).slice(0, 32),
+          insertValues: [dossier, liensJson],
+          cisForChange: null,
+          entityId: dossier,
+          officialDate: officialDateBySource.get('has_liens') ?? null,
+          changeSummary: { codeDossierHas: dossier, nbLiens: urls.length },
+        };
+      });
+      return {
+        table: 'has_liens_sans_avis',
+        entityType: 'has_lien_orphelin',
+        pkCols: ['code_dossier_has'],
+        insertCols: ['code_dossier_has', 'liens_json'],
+        rows,
+        writeFactor: 1,
+      };
+    }
+
+    case 8: {
+      const rows = (await loadSource('infos_importantes')).rows.map((info): TableRowDef => ({
+        pkValues: [info.rowKey],
+        pkKey: info.rowKey,
+        hash: info.rowKey,
+        insertValues: [info.rowKey, info.cis, info.dateDebut, info.dateFin, info.texteBrut, JSON.stringify(info.liens), validCisSet.has(info.cis) ? 0 : 1],
+        cisForChange: info.cis,
+        entityId: info.rowKey,
+        officialDate: info.dateDebut ?? null,
+        changeSummary: { dateDebut: info.dateDebut, dateFin: info.dateFin },
+      }));
+      return {
+        table: 'infos_importantes',
+        entityType: 'info_importante',
+        pkCols: ['row_key'],
+        insertCols: ['row_key', 'cis', 'date_debut', 'date_fin', 'texte_brut', 'liens_json', 'orphan_cis'],
+        rows,
+        writeFactor: 2,
+      };
+    }
+
+    case 9: {
+      const rows = (await loadSource('mitm')).rows.map((m): TableRowDef => ({
+        pkValues: [m.cis],
+        pkKey: m.cis,
+        hash: sha256NodeText(JSON.stringify(m)).slice(0, 32),
+        insertValues: [m.cis, m.codeAtc, m.denomination, m.titulaire, m.exploitant, m.datePublication, m.urlBdpm, validCisSet.has(m.cis) ? 0 : 1],
+        cisForChange: m.cis,
+        entityId: m.cis,
+        officialDate: m.datePublication ?? officialDateBySource.get('mitm') ?? null,
+        changeSummary: { codeAtc: m.codeAtc },
+      }));
+      return {
+        table: 'mitm',
+        entityType: 'mitm',
+        pkCols: ['cis'],
+        insertCols: ['cis', 'code_atc', 'denomination', 'titulaire', 'exploitant', 'date_publication', 'url_bdpm', 'orphan_cis'],
+        rows,
+        writeFactor: 1,
+      };
+    }
+
+    case 10: {
+      const termTypes = new Map<string, number>();
+      for (const s of (await loadSource('specialites')).rows) {
+        for (const t of tokenize(s.denomination)) {
+          if (t.length >= 3 && !/^\d+$/.test(t)) termTypes.set(t, (termTypes.get(t) ?? 0) | 1);
+        }
+      }
+      for (const c of (await loadSource('compositions')).rows) {
+        for (const t of tokenize(c.denominationSubstance)) {
+          if (t.length >= 3 && !/^\d+$/.test(t)) termTypes.set(t, (termTypes.get(t) ?? 0) | 2);
+        }
+      }
+      const rows: TableRowDef[] = Array.from(termTypes.entries()).map(([term, mask]) => {
+        const termType = mask === 3 ? 'both' : mask === 1 ? 'name' : 'substance';
+        return {
+          pkValues: [term],
+          pkKey: term,
+          hash: sha256NodeText(`${term}|${termType}`).slice(0, 32),
+          insertValues: [term, term.slice(0, 2), termType],
+          cisForChange: null,
+          entityId: term,
+          officialDate: null,
+          changeSummary: { termType },
+        };
+      });
+      return {
+        table: 'search_terms',
+        entityType: 'search_term',
+        pkCols: ['term'],
+        insertCols: ['term', 'prefix2', 'term_type'],
+        rows,
+        writeFactor: 2,
+      };
+    }
+
+    case 11: {
+      const tokenKinds = new Map<string, { token: string; cis: string; kind: number }>();
+      for (const s of (await loadSource('specialites')).rows) {
+        for (const t of tokenize(s.denomination)) {
+          if (t.length >= 3 && !/^\d+$/.test(t)) {
+            const tk = `${t}\x1f${s.cis}`;
+            const prev = tokenKinds.get(tk);
+            if (prev) prev.kind |= 1;
+            else tokenKinds.set(tk, { token: t, cis: s.cis, kind: 1 });
+          }
+        }
+      }
+      for (const c of (await loadSource('compositions')).rows) {
+        if (!validCisSet.has(c.cis)) continue;
+        for (const t of tokenize(c.denominationSubstance)) {
+          if (t.length >= 3 && !/^\d+$/.test(t)) {
+            const tk = `${t}\x1f${c.cis}`;
+            const prev = tokenKinds.get(tk);
+            if (prev) prev.kind |= 2;
+            else tokenKinds.set(tk, { token: t, cis: c.cis, kind: 2 });
+          }
+        }
+      }
+      const rows: TableRowDef[] = Array.from(tokenKinds.values()).map((entry) => ({
+        pkValues: [entry.token, entry.cis],
+        pkKey: `${entry.token}\x1f${entry.cis}`,
+        hash: sha256NodeText(`${entry.token}|${entry.cis}|${entry.kind}`).slice(0, 32),
+        insertValues: [entry.token, entry.cis, entry.kind],
+        cisForChange: null,
+        entityId: `${entry.token}:${entry.cis}`,
+        officialDate: null,
+        changeSummary: {},
+      }));
+      return {
+        table: 'search_tokens',
+        entityType: 'search_token',
+        pkCols: ['token', 'cis'],
+        insertCols: ['token', 'cis', 'kind'],
+        rows,
+        writeFactor: 1,
+      };
+    }
+
+    default:
+      throw new Error(`Index de table invalide : ${index}`);
   }
-
-  const dispoRows: TableRowDef[] = dataset.disponibilites.rows.map((d) => ({
-    pkValues: [d.rowKey],
-    pkKey: d.rowKey,
-    hash: d.rowKey,
-    insertValues: [
-      d.rowKey, d.cis, d.cip13, d.portee, d.codeStatut, d.libelleStatut,
-      d.dateDebut, d.dateMiseAJour, d.dateRemiseDisposition, d.urlAnsm,
-      validCisSet.has(d.cis) ? 0 : 1,
-    ],
-    cisForChange: d.cis,
-    entityId: d.cip13 ?? d.cis,
-    officialDate: d.dateMiseAJour ?? officialDateBySource.get('disponibilites') ?? null,
-    changeSummary: { codeStatut: d.codeStatut, libelleStatut: d.libelleStatut, cip13: d.cip13 },
-  }));
-
-  const generRows: TableRowDef[] = dataset.generiques.rows.map((g) => ({
-    pkValues: [g.groupeId, g.cis, g.typeCode, g.ordreTri],
-    pkKey: `${g.groupeId}\x1f${g.cis}\x1f${g.typeCode}\x1f${g.ordreTri}`,
-    hash: sha256Hex(JSON.stringify(g)).slice(0, 32),
-    insertValues: [
-      g.groupeId, g.cis, g.typeCode, g.ordreTri, g.libelleGroupe,
-      normalizeText(g.libelleGroupe), g.typeLibelle, validCisSet.has(g.cis) ? 0 : 1,
-    ],
-    cisForChange: g.cis,
-    entityId: `${g.groupeId}:${g.cis}`,
-    officialDate: officialDateBySource.get('generiques') ?? null,
-    changeSummary: { groupeId: g.groupeId, typeLibelle: g.typeLibelle },
-  }));
-
-  const avisRows: TableRowDef[] = Array.from(avisMap.values()).map((a) => {
-    const liens = linksByDossier.get(a.codeDossierHas) ?? [];
-    const smrJson = JSON.stringify(a.smr);
-    const asmrJson = JSON.stringify(a.asmr);
-    const liensJson = JSON.stringify(liens);
-    return {
-      pkValues: [a.cis, a.codeDossierHas],
-      pkKey: `${a.cis}\x1f${a.codeDossierHas}`,
-      hash: sha256Hex(`${smrJson}|${asmrJson}|${liensJson}`).slice(0, 32),
-      insertValues: [
-        a.cis, a.codeDossierHas, smrJson, asmrJson, liensJson, a.lastDate,
-        validCisSet.has(a.cis) ? 0 : 1,
-      ],
-      cisForChange: a.cis,
-      entityId: `${a.cis}:${a.codeDossierHas}`,
-      officialDate: a.lastDate ?? officialDateBySource.get('has_smr') ?? null,
-      changeSummary: { codeDossierHas: a.codeDossierHas, nbSmr: a.smr.length, nbAsmr: a.asmr.length },
-    };
-  });
-
-  const orphanLinksRows: TableRowDef[] = [];
-  for (const [dossier, urls] of linksByDossier.entries()) {
-    if (evalDossiers.has(dossier)) continue;
-    const liensJson = JSON.stringify(urls);
-    orphanLinksRows.push({
-      pkValues: [dossier],
-      pkKey: dossier,
-      hash: sha256Hex(liensJson).slice(0, 32),
-      insertValues: [dossier, liensJson],
-      cisForChange: null,
-      entityId: dossier,
-      officialDate: officialDateBySource.get('has_liens') ?? null,
-      changeSummary: { codeDossierHas: dossier, nbLiens: urls.length },
-    });
-  }
-
-  const infoRows: TableRowDef[] = dataset.infos_importantes.rows.map((info) => ({
-    pkValues: [info.rowKey],
-    pkKey: info.rowKey,
-    hash: info.rowKey,
-    insertValues: [
-      info.rowKey, info.cis, info.dateDebut, info.dateFin, info.texteBrut,
-      JSON.stringify(info.liens), validCisSet.has(info.cis) ? 0 : 1,
-    ],
-    cisForChange: info.cis,
-    entityId: info.rowKey,
-    officialDate: info.dateDebut ?? null,
-    changeSummary: { dateDebut: info.dateDebut, dateFin: info.dateFin },
-  }));
-
-  const mitmRows: TableRowDef[] = dataset.mitm.rows.map((m) => ({
-    pkValues: [m.cis],
-    pkKey: m.cis,
-    hash: sha256Hex(JSON.stringify(m)).slice(0, 32),
-    insertValues: [
-      m.cis, m.codeAtc, m.denomination, m.titulaire, m.exploitant,
-      m.datePublication, m.urlBdpm, validCisSet.has(m.cis) ? 0 : 1,
-    ],
-    cisForChange: m.cis,
-    entityId: m.cis,
-    officialDate: m.datePublication ?? officialDateBySource.get('mitm') ?? null,
-    changeSummary: { codeAtc: m.codeAtc },
-  }));
-
-  const termRows: TableRowDef[] = Array.from(termTypes.entries()).map(([term, mask]) => {
-    const termType = mask === 3 ? 'both' : mask === 1 ? 'name' : 'substance';
-    return {
-      pkValues: [term],
-      pkKey: term,
-      hash: sha256Hex(`${term}|${termType}`).slice(0, 32),
-      insertValues: [term, term.slice(0, 2), termType],
-      cisForChange: null,
-      entityId: term,
-      officialDate: null,
-      changeSummary: { termType },
-    };
-  });
-
-  const tokenRows: TableRowDef[] = Array.from(tokenKinds.values()).map((entry) => ({
-    pkValues: [entry.token, entry.cis],
-    pkKey: `${entry.token}\x1f${entry.cis}`,
-    hash: sha256Hex(`${entry.token}|${entry.cis}|${entry.kind}`).slice(0, 32),
-    insertValues: [entry.token, entry.cis, entry.kind],
-    cisForChange: null,
-    entityId: `${entry.token}:${entry.cis}`,
-    officialDate: null,
-    changeSummary: {},
-  }));
-
-  return [
-    {
-      table: 'medicament_fiches',
-      entityType: 'medicament',
-      pkCols: ['cis'],
-      insertCols: [
-        'cis', 'denomination', 'denomination_norm', 'forme', 'forme_norm',
-        'statut_amm', 'type_procedure', 'etat_commercialisation', 'commercialisee',
-        'date_amm', 'statut_bdm', 'numero_eur', 'titulaires', 'surveillance_renforcee',
-        'has_generique', 'has_rupture', 'has_tension', 'is_mitm', 'code_atc',
-        'groupe_generique_id', 'summary_json', 'detail_json',
-      ],
-      rows: ficheRows,
-      writeFactor: 2,
-    },
-    {
-      table: 'presentations',
-      entityType: 'presentation',
-      pkCols: ['cip13'],
-      insertCols: [
-        'cip13', 'cip7', 'cis', 'libelle', 'statut_administratif', 'etat_commercialisation',
-        'commercialisee', 'date_declaration', 'agrement_collectivites',
-        'taux_remboursement_raw', 'taux_remboursement_json', 'remboursee',
-        'prix_ht', 'prix_public', 'honoraires', 'indications_remboursement', 'orphan_cis',
-      ],
-      rows: presRows,
-      writeFactor: 3,
-    },
-    {
-      table: 'medicament_substances',
-      entityType: 'substance',
-      pkCols: ['cis', 'code_substance', 'nature'],
-      insertCols: [
-        'cis', 'code_substance', 'nature', 'denomination', 'denomination_norm',
-        'dosage_sample', 'reference_sample', 'orphan_cis',
-      ],
-      rows: subRows,
-      writeFactor: 2,
-    },
-    {
-      table: 'medicament_voies',
-      entityType: 'voie',
-      pkCols: ['cis', 'voie_norm'],
-      insertCols: ['cis', 'voie_norm', 'voie_label'],
-      rows: voieRows,
-      writeFactor: 2,
-    },
-    {
-      table: 'disponibilites',
-      entityType: 'disponibilite',
-      pkCols: ['row_key'],
-      insertCols: [
-        'row_key', 'cis', 'cip13', 'portee', 'code_statut', 'libelle_statut',
-        'date_debut', 'date_maj', 'date_remise_dispo', 'url_ansm', 'orphan_cis',
-      ],
-      rows: dispoRows,
-      writeFactor: 2,
-    },
-    {
-      table: 'generiques',
-      entityType: 'generique',
-      pkCols: ['groupe_id', 'cis', 'type_generique', 'ordre_tri'],
-      insertCols: [
-        'groupe_id', 'cis', 'type_generique', 'ordre_tri',
-        'groupe_libelle', 'groupe_libelle_norm', 'type_libelle', 'orphan_cis',
-      ],
-      rows: generRows,
-      writeFactor: 2,
-    },
-    {
-      table: 'avis_has',
-      entityType: 'avis_has',
-      pkCols: ['cis', 'code_dossier_has'],
-      insertCols: ['cis', 'code_dossier_has', 'smr_json', 'asmr_json', 'liens_ct_json', 'last_date_avis', 'orphan_cis'],
-      rows: avisRows,
-      writeFactor: 2,
-    },
-    {
-      table: 'has_liens_sans_avis',
-      entityType: 'has_lien_orphelin',
-      pkCols: ['code_dossier_has'],
-      insertCols: ['code_dossier_has', 'liens_json'],
-      rows: orphanLinksRows,
-      writeFactor: 1,
-    },
-    {
-      table: 'infos_importantes',
-      entityType: 'info_importante',
-      pkCols: ['row_key'],
-      insertCols: ['row_key', 'cis', 'date_debut', 'date_fin', 'texte_brut', 'liens_json', 'orphan_cis'],
-      rows: infoRows,
-      writeFactor: 2,
-    },
-    {
-      table: 'mitm',
-      entityType: 'mitm',
-      pkCols: ['cis'],
-      insertCols: ['cis', 'code_atc', 'denomination', 'titulaire', 'exploitant', 'date_publication', 'url_bdpm', 'orphan_cis'],
-      rows: mitmRows,
-      writeFactor: 1,
-    },
-    {
-      table: 'search_terms',
-      entityType: 'search_term',
-      pkCols: ['term'],
-      insertCols: ['term', 'prefix2', 'term_type'],
-      rows: termRows,
-      writeFactor: 2,
-    },
-    {
-      table: 'search_tokens',
-      entityType: 'search_token',
-      pkCols: ['token', 'cis'],
-      insertCols: ['token', 'cis', 'kind'],
-      rows: tokenRows,
-      writeFactor: 1,
-    },
-  ];
 }
 
+/** Collecte les 11 fichiers bruts un par un vers R2 sans conserver les buffers en RAM. */
 async function collectFiles(
   options: SyncOptions,
   now: Date
-): Promise<{
-  snapshot: SnapshotPayload;
-  bytesBySource: Record<BdpmSourceId, Uint8Array>;
-  filesChecked: number;
-}> {
-  const bytesBySource = {} as Record<BdpmSourceId, Uint8Array>;
+): Promise<{ snapshot: SnapshotPayload; filesChecked: number }> {
   const sources: SourceFileMetadata[] = [];
   const fetchedAt = now.toISOString();
 
   if (options.mode === 'replay') {
     const rawDir = options.localRawDir ?? '.bdpm-data/raw';
     for (const spec of BDPM_SOURCES) {
-      const filePath = join(rawDir, spec.filename);
-      const buf = await readFile(filePath);
+      const buf = await readFile(join(rawDir, spec.filename));
       const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-      const sha256 = sha256Bytes(bytes);
+      const sha256 = sha256NodeBytes(bytes);
       const r2Key = `raw/sha256/${sha256}.bin`;
       if (!(await options.storage.exists(r2Key))) {
         await options.storage.put(r2Key, bytes, 'application/octet-stream');
       }
-      bytesBySource[spec.id] = bytes;
       sources.push({
         sourceId: spec.id,
         filename: spec.filename,
@@ -747,7 +772,6 @@ async function collectFiles(
     }
     return {
       snapshot: { pageDate: null, collectedAt: fetchedAt, sources, unknownResources: [], missingSources: [] },
-      bytesBySource,
       filesChecked: BDPM_SOURCES.length,
     };
   }
@@ -757,9 +781,8 @@ async function collectFiles(
   const pageHtml = new TextDecoder('utf-8').decode(pageResult.bytes);
   const discovery = parseDownloadPageHtml(pageHtml, fetchedAt);
 
-  // Charge le manifeste actif pour réutiliser les empreintes inchangées si récent.
-  const activeRelease = await options.db.query<{ manifest_json: string; published_at: string | null }>(
-    `SELECT r.manifest_json, r.published_at
+  const activeRelease = await options.db.query<{ manifest_json: string }>(
+    `SELECT r.manifest_json
      FROM active_pointer p
      JOIN releases r ON r.rev = p.active_rev
      WHERE p.id = 1`
@@ -786,7 +809,6 @@ async function collectFiles(
   for (const spec of BDPM_SOURCES) {
     const discovered = discovery.known.find((k) => k.sourceId === spec.id);
     if (!discovered) {
-      // N'interprète jamais un fichier manquant comme une suppression générale.
       throw new Error(`Ressource officielle manquante sur /telechargement : ${spec.filename}`);
     }
 
@@ -800,21 +822,16 @@ async function collectFiles(
       (await options.storage.exists(prev.r2Key));
 
     if (canReuseStatic && prev) {
-      const cachedBytes = await options.storage.get(prev.r2Key);
-      if (cachedBytes) {
-        bytesBySource[spec.id] = cachedBytes;
-        sources.push({ ...prev, fetchedAt });
-        continue;
-      }
+      sources.push({ ...prev, fetchedAt });
+      continue;
     }
 
     const res = await safeFetchBdpm(discovered.url, { fetchImpl: options.fetchImpl });
-    const sha256 = sha256Bytes(res.bytes);
+    const sha256 = sha256NodeBytes(res.bytes);
     const r2Key = `raw/sha256/${sha256}.bin`;
     if (!(await options.storage.exists(r2Key))) {
       await options.storage.put(r2Key, res.bytes, 'application/octet-stream');
     }
-    bytesBySource[spec.id] = res.bytes;
     sources.push({
       sourceId: spec.id,
       filename: spec.filename,
@@ -843,8 +860,158 @@ async function collectFiles(
       unknownResources: discovery.unknownResources,
       missingSources: discovery.missingSources,
     },
-    bytesBySource,
     filesChecked: BDPM_SOURCES.length,
+  };
+}
+
+/** Valide les 11 fichiers un par un sans jamais garder les 164k lignes en RAM. */
+async function validateStreaming(
+  snapshot: SnapshotPayload,
+  loadSource: SourceLoader,
+  previousCounts: Record<string, number> | null,
+  allowSmallFixture: boolean
+): Promise<{
+  ok: boolean;
+  anomalies: ValidationAnomaly[];
+  counts: Record<string, number>;
+  enrichedSources: SourceFileMetadata[];
+  validCisSet: Set<string>;
+}> {
+  const anomalies: ValidationAnomaly[] = [];
+  const counts: Record<string, number> = {};
+  const enrichedSources: SourceFileMetadata[] = [];
+  const validCisSet = new Set<string>();
+  const evalDossiers = new Set<string>();
+  const hasLinkDossiers = new Set<string>();
+
+  const metaById = new Map(snapshot.sources.map((s) => [s.sourceId, s]));
+
+  // Commence toujours par `specialites` pour bâtir validCisSet (~1 Mio).
+  for (const spec of BDPM_SOURCES) {
+    const meta = metaById.get(spec.id);
+    if (!meta) throw new Error(`Source manquante dans le snapshot : ${spec.id}`);
+    const report = await loadSource(spec.id);
+    counts[spec.id] = report.parsedRows;
+
+    if (spec.id === 'specialites') {
+      for (const row of (report as ParsedDataset['specialites']).rows) {
+        validCisSet.add(row.cis);
+      }
+    } else if (spec.id === 'has_smr' || spec.id === 'has_asmr') {
+      for (const row of (report as ParsedDataset['has_smr']).rows) {
+        evalDossiers.add(row.codeDossierHas);
+      }
+    } else if (spec.id === 'has_liens') {
+      for (const row of (report as ParsedDataset['has_liens']).rows) {
+        hasLinkDossiers.add(row.codeDossierHas);
+      }
+    }
+
+    if (report.readLines > 0 && report.rejectedLines / report.readLines > 0.02) {
+      anomalies.push({
+        severity: 'blocking',
+        sourceId: spec.id,
+        code: 'HIGH_REJECT_RATE',
+        message: `Taux de lignes rejetées trop élevé (${report.rejectedLines}/${report.readLines})`,
+        count: report.rejectedLines,
+      });
+    }
+    if (!allowSmallFixture) {
+      const minRows = MINIMUM_EXPECTED_ROWS[spec.id];
+      if (minRows !== undefined && report.parsedRows < minRows) {
+        anomalies.push({
+          severity: 'blocking',
+          sourceId: spec.id,
+          code: 'TRUNCATED_FILE',
+          message: `Volume insuffisant (${report.parsedRows} < ${minRows}) — fichier probablement tronqué`,
+          count: report.parsedRows,
+        });
+      }
+    }
+    if (previousCounts && previousCounts[spec.id] && previousCounts[spec.id]! >= 100) {
+      const prev = previousCounts[spec.id]!;
+      const deltaRatio = (report.parsedRows - prev) / prev;
+      if (spec.id !== 'disponibilites' && spec.id !== 'infos_importantes' && deltaRatio < -0.2) {
+        anomalies.push({
+          severity: 'blocking',
+          sourceId: spec.id,
+          code: 'VOLUME_DROP',
+          message: `Chute de volume de ${Math.round(deltaRatio * 100)} % (${prev} -> ${report.parsedRows})`,
+          count: report.parsedRows,
+        });
+      }
+    }
+    if (report.emptyLines > 0) {
+      anomalies.push({ severity: 'documented', sourceId: spec.id, code: 'EMPTY_LINES', message: `${report.emptyLines} ligne(s) vide(s) ignorée(s)`, count: report.emptyLines });
+    }
+    if (report.duplicateLines > 0) {
+      anomalies.push({ severity: 'documented', sourceId: spec.id, code: 'DUPLICATE_LINES', message: `${report.duplicateLines} doublon(s) exact(s) dédupliqué(s)`, count: report.duplicateLines });
+    }
+    if (report.warnings.length > 0 && report.rejectedLines > 0) {
+      anomalies.push({ severity: 'warning', sourceId: spec.id, code: 'REJECTED_LINES', message: `${report.rejectedLines} ligne(s) rejetée(s)`, count: report.rejectedLines });
+    }
+
+    if (
+      spec.id === 'presentations' || spec.id === 'has_smr' || spec.id === 'has_asmr' ||
+      spec.id === 'generiques' || spec.id === 'disponibilites' || spec.id === 'mitm' ||
+      spec.id === 'infos_importantes'
+    ) {
+      const orphans = new Set<string>();
+      for (const row of report.rows as Array<{ cis: string }>) {
+        if (!validCisSet.has(row.cis)) orphans.add(row.cis);
+      }
+      if (orphans.size > 0) {
+        anomalies.push({
+          severity: 'documented',
+          sourceId: spec.id,
+          code: 'ORPHAN_CIS',
+          message: `${orphans.size} CIS absents de CIS_bdpm.txt (conservés avec orphanCis=true)`,
+          count: orphans.size,
+        });
+      }
+    }
+
+    enrichedSources.push({
+      ...meta,
+      encoding: report.encoding,
+      readLines: report.readLines,
+      emptyLines: report.emptyLines,
+      duplicateLines: report.duplicateLines,
+      rejectedLines: report.rejectedLines,
+      parsedRows: report.parsedRows,
+    });
+  }
+
+  let orphanDossierCount = 0;
+  for (const d of hasLinkDossiers) {
+    if (!evalDossiers.has(d)) orphanDossierCount++;
+  }
+  if (orphanDossierCount > 0) {
+    anomalies.push({
+      severity: 'documented',
+      sourceId: 'has_liens',
+      code: 'ORPHAN_HAS_DOSSIERS',
+      message: `${orphanDossierCount} dossier(s) HAS sans évaluation SMR/ASMR associée (conservés)`,
+      count: orphanDossierCount,
+    });
+  }
+
+  if (snapshot.unknownResources.length > 0) {
+    anomalies.push({
+      severity: 'warning',
+      sourceId: 'discovery',
+      code: 'UNKNOWN_RESOURCES',
+      message: `${snapshot.unknownResources.length} ressource(s) nouvelle(s) détectée(s) et non importée(s) automatiquement`,
+      count: snapshot.unknownResources.length,
+    });
+  }
+
+  return {
+    ok: !anomalies.some((a) => a.severity === 'blocking'),
+    anomalies,
+    counts,
+    enrichedSources,
+    validCisSet,
   };
 }
 
@@ -857,7 +1024,7 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
   const dailyWriteBudget = options.dailyWriteBudget ?? 85_000;
   const dailyReadBudget = options.dailyReadBudget ?? 4_000_000;
   const maxRunDurationMs = options.maxRunDurationMs ?? 150_000;
-  const lockTtlMs = options.lockTtlMs ?? 600_000;
+  const lockTtlMs = options.lockTtlMs ?? 300_000;
   const batchSize = options.batchSize ?? 150;
 
   options.db.resetMetrics();
@@ -887,7 +1054,6 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
   );
 
   try {
-    // 1. Vérifie s'il existe un snapshot figé à reprendre (chargement multi-jours).
     const progressRows = await options.db.query<{
       job_id: string;
       target_rev: number;
@@ -906,7 +1072,6 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
     let jobId: string;
     let targetRev: number;
     let snapshot: SnapshotPayload;
-    let bytesBySource = {} as Record<BdpmSourceId, Uint8Array>;
     let cursor: CursorState;
     let filesChecked = 0;
     let resumedFromCursor = false;
@@ -917,19 +1082,12 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       targetRev = progressRows[0].target_rev;
       snapshot = JSON.parse(progressRows[0].snapshot_json) as SnapshotPayload;
       cursor = JSON.parse(progressRows[0].cursor_json) as CursorState;
-      for (const s of snapshot.sources) {
-        const bytes = await options.storage.get(s.r2Key);
-        if (!bytes) throw new Error(`Objet brut figé manquant dans R2 : ${s.r2Key}`);
-        bytesBySource[s.sourceId] = bytes;
-      }
       filesChecked = snapshot.sources.length;
     } else {
       const collected = await collectFiles(options, startDate);
       snapshot = collected.snapshot;
-      bytesBySource = collected.bytesBySource;
       filesChecked = collected.filesChecked;
 
-      // Vérifie si les empreintes SHA-256 des 11 fichiers sont strictement identiques à la version active.
       if (activeRev !== null && !options.forceReprocess) {
         const activeRel = await options.db.query<{ manifest_json: string; parser_version: string }>(
           'SELECT manifest_json, parser_version FROM releases WHERE rev = ?',
@@ -975,9 +1133,7 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
         }
       }
 
-      const maxRevRow = await options.db.query<{ max_rev: number | null }>(
-        'SELECT MAX(rev) AS max_rev FROM releases'
-      );
+      const maxRevRow = await options.db.query<{ max_rev: number | null }>('SELECT MAX(rev) AS max_rev FROM releases');
       targetRev = (maxRevRow[0]?.max_rev ?? 0) + 1;
       jobId = randomUUID();
       cursor = { tableIndex: 0, phase: 'close', rowOffset: 0, filesChanged: 0 };
@@ -989,44 +1145,23 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       );
     }
 
-    // 2. Parse complet des 11 fichiers
-    const dataset = parseAllBdpmFiles(bytesBySource);
-    const enrichedSources: SourceFileMetadata[] = snapshot.sources.map((s) => {
-      const report = dataset[s.sourceId];
-      return {
-        ...s,
-        encoding: report.encoding,
-        readLines: report.readLines,
-        emptyLines: report.emptyLines,
-        duplicateLines: report.duplicateLines,
-        rejectedLines: report.rejectedLines,
-        parsedRows: report.parsedRows,
-      };
-    });
+    const loadSource = createSourceLoader(options.storage, snapshot);
 
-    // 3. Validation avant écriture
     let previousCounts: Record<string, number> | null = null;
     if (activeRev !== null) {
-      const prevRel = await options.db.query<{ counts_json: string }>(
-        'SELECT counts_json FROM releases WHERE rev = ?',
-        [activeRev]
-      );
+      const prevRel = await options.db.query<{ counts_json: string }>('SELECT counts_json FROM releases WHERE rev = ?', [activeRev]);
       if (prevRel[0]?.counts_json) {
         previousCounts = JSON.parse(prevRel[0].counts_json) as Record<string, number>;
       }
     }
-    const validation = validateDataset(dataset, previousCounts, {
-      allowSmallFixture: options.allowSmallFixture,
-    });
-    if (snapshot.unknownResources.length > 0) {
-      validation.anomalies.push({
-        severity: 'warning',
-        sourceId: 'discovery',
-        code: 'UNKNOWN_RESOURCES',
-        message: `${snapshot.unknownResources.length} ressource(s) nouvelle(s) détectée(s) et non importée(s) automatiquement`,
-        count: snapshot.unknownResources.length,
-      });
-    }
+
+    // Validation en flux (1 fichier en RAM à la fois)
+    const validation = await validateStreaming(
+      snapshot,
+      loadSource,
+      previousCounts,
+      options.allowSmallFixture ?? false
+    );
     if (!validation.ok) {
       const msg = validation.anomalies
         .filter((a) => a.severity === 'blocking')
@@ -1035,13 +1170,11 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       throw new Error(`Validation bloquante échouée : ${msg}`);
     }
 
-    // 4. Vérifie le nombre de fichiers modifiés par rapport à la révision active.
+    const { enrichedSources, validCisSet } = validation;
+
     let filesChanged = enrichedSources.length;
     if (activeRev !== null) {
-      const prevRel = await options.db.query<{ manifest_json: string }>(
-        'SELECT manifest_json FROM releases WHERE rev = ?',
-        [activeRev]
-      );
+      const prevRel = await options.db.query<{ manifest_json: string }>('SELECT manifest_json FROM releases WHERE rev = ?', [activeRev]);
       if (prevRel[0]?.manifest_json) {
         const prevManifest = JSON.parse(prevRel[0].manifest_json) as { sources: SourceFileMetadata[] };
         const prevMap = new Map(prevManifest.sources.map((s) => [s.sourceId, s.sha256]));
@@ -1049,8 +1182,11 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       }
     }
 
-    // 5. Enregistre ou met à jour la release en 'staging'.
-    const officialDates = Object.fromEntries(enrichedSources.map((s) => [s.sourceId, s.officialDate]));
+    const officialDateBySource = new Map<BdpmSourceId, string | null>(
+      enrichedSources.map((s) => [s.sourceId, s.officialDate])
+    );
+    const officialDates = Object.fromEntries(officialDateBySource.entries());
+
     await options.db.execute(
       `INSERT OR IGNORE INTO releases
        (rev, status, parser_version, manifest_json, source_dates_json, counts_json, anomalies_json, created_at)
@@ -1066,14 +1202,11 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       ]
     );
 
-    // 6. Diff MVCC reprenable table par table avec respect strict du budget D1 & durée max.
-    const plans = buildTablePlans(dataset, enrichedSources);
     const changesToLog: ChangeEntry[] = [];
     const baseUsage = await getDailyUsage(options.db, day);
 
-    for (let tIdx = cursor.tableIndex; tIdx < plans.length; tIdx++) {
-      const plan = plans[tIdx]!;
-      // Charge l'état actif pour ce plan afin de n'écrire QUE les différences.
+    for (let tIdx = cursor.tableIndex; tIdx < TABLE_PLAN_COUNT; tIdx++) {
+      const plan = await buildTablePlanAt(tIdx, loadSource, validCisSet, officialDateBySource);
       const selectCols = [...plan.pkCols, 'content_hash'].join(', ');
       const existingRows = await options.db.query<Record<string, SqlParam>>(
         `SELECT ${selectCols} FROM ${plan.table} WHERE valid_to_rev IS NULL AND valid_from_rev < ?`,
@@ -1099,12 +1232,8 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       for (const row of plan.rows) {
         targetMap.set(row.pkKey, row);
         const existing = activeMap.get(row.pkKey);
-        if (existing && existing.hash === row.hash) {
-          continue; // Inchangé : 0 écriture !
-        }
-        if (stagedSet.has(row.pkKey)) {
-          continue; // Déjà écrit dans une exécution précédente reprise par curseur.
-        }
+        if (existing && existing.hash === row.hash) continue;
+        if (stagedSet.has(row.pkKey)) continue;
         toInsert.push(row);
         if (activeRev !== null && plan.entityType !== 'search_term' && plan.entityType !== 'search_token' && plan.entityType !== 'voie') {
           changesToLog.push({
@@ -1140,8 +1269,8 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       const startPhase = tIdx === cursor.tableIndex ? cursor.phase : 'close';
       const startOffset = tIdx === cursor.tableIndex ? cursor.rowOffset : 0;
 
-      // Phase A : fermer les anciennes lignes modifiées/supprimées
       if (startPhase === 'close') {
+        let closeBatchCount = 0;
         for (let off = startOffset; off < toClose.length; off += batchSize) {
           const metricsNow = options.db.getMetrics();
           const estNext = Math.min(batchSize, toClose.length - off);
@@ -1164,20 +1293,28 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
           }
 
           const slice = toClose.slice(off, off + batchSize);
-          const stmts: SqlStatement[] = slice.map((pkVals) => ({
-            sql: `UPDATE ${plan.table} SET valid_to_rev = ? WHERE ${wherePk} AND valid_to_rev IS NULL`,
-            params: [targetRev, ...pkVals],
-          }));
-          await options.db.batch(stmts);
+          await options.db.batch(
+            slice.map((pkVals) => ({
+              sql: `UPDATE ${plan.table} SET valid_to_rev = ? WHERE ${wherePk} AND valid_to_rev IS NULL`,
+              params: [targetRev, ...pkVals],
+            }))
+          );
+          closeBatchCount++;
+          if (closeBatchCount % 20 === 0) {
+            await options.db.execute(
+              'UPDATE sync_progress SET cursor_json = ?, updated_at = ? WHERE job_id = ?',
+              [JSON.stringify({ tableIndex: tIdx, phase: 'close', rowOffset: off + slice.length, filesChanged }), nowFn().toISOString(), jobId]
+            );
+          }
         }
       }
 
-      // Phase B : insérer les nouvelles lignes ou versions modifiées
       const insertOffset = tIdx === cursor.tableIndex && startPhase === 'insert' ? startOffset : 0;
       const allCols = [...plan.insertCols, 'valid_from_rev', 'valid_to_rev', 'content_hash'];
       const placeholders = allCols.map(() => '?').join(', ');
       const insertSql = `INSERT OR IGNORE INTO ${plan.table} (${allCols.join(', ')}) VALUES (${placeholders})`;
 
+      let insertBatchCount = 0;
       for (let off = insertOffset; off < toInsert.length; off += batchSize) {
         const metricsNow = options.db.getMetrics();
         const estNext = Math.min(batchSize, toInsert.length - off) * plan.writeFactor;
@@ -1200,14 +1337,21 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
         }
 
         const slice = toInsert.slice(off, off + batchSize);
-        const stmts: SqlStatement[] = slice.map((row) => ({
-          sql: insertSql,
-          params: [...row.insertValues, targetRev, null, row.hash],
-        }));
-        await options.db.batch(stmts);
+        await options.db.batch(
+          slice.map((row) => ({
+            sql: insertSql,
+            params: [...row.insertValues, targetRev, null, row.hash],
+          }))
+        );
+        insertBatchCount++;
+        if (insertBatchCount % 20 === 0) {
+          await options.db.execute(
+            'UPDATE sync_progress SET cursor_json = ?, updated_at = ? WHERE job_id = ?',
+            [JSON.stringify({ tableIndex: tIdx, phase: 'insert', rowOffset: off + slice.length, filesChanged }), nowFn().toISOString(), jobId]
+          );
+        }
       }
 
-      // Met à jour le curseur après chaque table terminée.
       cursor = { tableIndex: tIdx + 1, phase: 'close', rowOffset: 0, filesChanged };
       await options.db.execute(
         'UPDATE sync_progress SET cursor_json = ?, updated_at = ? WHERE job_id = ?',
@@ -1215,7 +1359,6 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       );
     }
 
-    // 7. Génération & upload des exports vérifiés (avant bascule publique).
     const publishIso = nowFn().toISOString();
     let exportsResult: GeneratedExports | undefined;
     let exportArtifacts: ExportArtifact[] = [];
@@ -1223,14 +1366,14 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       exportsResult = await generateAndUploadExports({
         rev: targetRev,
         publishedAt: publishIso,
-        dataset,
+        loadSource,
         sources: enrichedSources,
+        expectedCounts: validation.counts,
         storage: options.storage,
       });
       exportArtifacts = exportsResult.artifacts;
     }
 
-    // 8. Enregistrement du journal des changements (pour /v1/changements et /v1/medicaments/:cis/historique).
     if (changesToLog.length > 0) {
       const capped = changesToLog.slice(0, 5000);
       const stmts: SqlStatement[] = capped.map((ch) => ({
@@ -1243,7 +1386,6 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       }));
       await options.db.batch(stmts);
     } else if (activeRev === null) {
-      // Première observation : consigne l'événement de création de la base.
       await options.db.execute(
         `INSERT INTO changes (rev, entity_type, entity_id, cis, change_type, date_officielle, date_detection, summary_json)
          VALUES (?, 'release', ?, NULL, 'added', ?, ?, ?)`,
@@ -1257,7 +1399,6 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       );
     }
 
-    // 9. Sauvegarde du manifeste dans R2 et bascule atomique du pointeur actif.
     await options.storage.put(
       `manifests/rev-${targetRev}.json`,
       new TextEncoder().encode(
@@ -1275,9 +1416,7 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
     );
 
     await options.db.execute(
-      `UPDATE releases
-       SET status = 'published', published_at = ?, exports_json = ?
-       WHERE rev = ?`,
+      `UPDATE releases SET status = 'published', published_at = ?, exports_json = ? WHERE rev = ?`,
       [publishIso, JSON.stringify(exportArtifacts), targetRev]
     );
     if (activeRev !== null && activeRev !== targetRev) {
@@ -1287,11 +1426,8 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       );
     }
 
-    // Bascule atomique unique sur active_pointer : conserve activeRev en previous_rev pour rollback.
     await options.db.execute(
-      `UPDATE active_pointer
-       SET previous_rev = active_rev, active_rev = ?, updated_at = ?
-       WHERE id = 1`,
+      `UPDATE active_pointer SET previous_rev = active_rev, active_rev = ?, updated_at = ? WHERE id = 1`,
       [targetRev, publishIso]
     );
 
@@ -1300,7 +1436,6 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       [publishIso, publishIso, jobId]
     );
 
-    // Purge bornée des révisions obsolètes (< min(active_rev, previous_rev)) sans risquer la publication.
     try {
       await cleanupOldRevisions({
         db: options.db,
@@ -1477,12 +1612,6 @@ export interface CleanupResult {
   readonly runsDeleted: number;
 }
 
-/**
- * Purge bornée des données obsolètes pour rester durablement sous la limite D1 (500 Mo) et R2.
- * - Conserve toujours la révision active ET `previous_rev` (donc seuil <= min(active_rev, previous_rev)).
- * - Ne supprime jamais les fichiers bruts `raw/sha256/*` ni les manifestes.
- * - S'arrête proprement avant d'entamer la marge du budget D1 quotidien ou le délai max.
- */
 export async function cleanupOldRevisions(params: {
   db: SyncDb;
   storage: ObjectStorage;
@@ -1520,8 +1649,6 @@ export async function cleanupOldRevisions(params: {
   if (activeRev !== null && previousRev !== null) {
     const minRetainedRev = Math.min(activeRev, previousRev);
 
-    // 1. Suppression par lots des lignes MVCC fermées au plus tard à `minRetainedRev`
-    // (invisibles à la fois pour active_rev et pour un rollback vers previous_rev).
     for (const table of MVCC_TABLES) {
       while (hasBudget(batchSize)) {
         const res = await params.db.execute(
@@ -1538,7 +1665,6 @@ export async function cleanupOldRevisions(params: {
       }
     }
 
-    // 2. Suppression dans R2 des exports liés aux révisions < minRetainedRev.
     const oldReleases = await params.db.query<{ rev: number; exports_json: string | null }>(
       `SELECT rev, exports_json FROM releases
        WHERE status IN ('superseded', 'rolled_back')
@@ -1567,7 +1693,6 @@ export async function cleanupOldRevisions(params: {
     }
   }
 
-  // 3. Purge des anciens logs d'exécution sync_runs (> 90 jours).
   if (hasBudget(batchSize)) {
     const cutoffIso = new Date(now.getTime() - runRetentionDays * 86_400_000).toISOString();
     const res = await params.db.execute(
@@ -1583,7 +1708,6 @@ export async function cleanupOldRevisions(params: {
   return { rowsDeleted, exportsDeleted, runsDeleted };
 }
 
-/** Retour arrière atomique sur la révision précédente validée. */
 export async function rollbackRelease(db: SyncDb, now: Date = new Date()): Promise<{
   ok: boolean;
   activeRev: number | null;

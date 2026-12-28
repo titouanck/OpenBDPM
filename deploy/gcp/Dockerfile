@@ -12,6 +12,7 @@ RUN npm run build && npm prune --omit=dev --legacy-peer-deps
 FROM node:24-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
+ENV NODE_OPTIONS="--max-old-space-size=256"
 
 # Utilisateur non-root dédié
 RUN addgroup -S openbdpm && adduser -S openbdpm -G openbdpm

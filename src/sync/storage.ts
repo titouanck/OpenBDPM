@@ -1,9 +1,11 @@
-import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { copyFile, mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, normalize } from 'node:path';
 import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 
 export interface ObjectStorage {
   put(key: string, body: Uint8Array, contentType: string): Promise<void>;
+  putFile(key: string, filePath: string, contentType: string): Promise<void>;
   get(key: string): Promise<Uint8Array | null>;
   exists(key: string): Promise<boolean>;
   delete(key: string): Promise<void>;
@@ -22,6 +24,12 @@ export class LocalFsStorage implements ObjectStorage {
     const target = safeJoin(this.rootDir, key);
     await mkdir(dirname(target), { recursive: true });
     await writeFile(target, body);
+  }
+
+  async putFile(key: string, filePath: string, _contentType: string): Promise<void> {
+    const target = safeJoin(this.rootDir, key);
+    await mkdir(dirname(target), { recursive: true });
+    await copyFile(filePath, target);
   }
 
   async get(key: string): Promise<Uint8Array | null> {
@@ -84,6 +92,20 @@ export class R2S3Storage implements ObjectStorage {
         Bucket: this.bucket,
         Key: key,
         Body: body,
+        ContentType: contentType,
+      })
+    );
+  }
+
+  async putFile(key: string, filePath: string, contentType: string): Promise<void> {
+    const info = await stat(filePath);
+    const body = createReadStream(filePath);
+    await this.client.send(
+      new PutObjectCommand({
+        Bucket: this.bucket,
+        Key: key,
+        Body: body,
+        ContentLength: info.size,
         ContentType: contentType,
       })
     );

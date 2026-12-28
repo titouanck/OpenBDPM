@@ -135,50 +135,125 @@ interface D1QueryResponse<T> {
   }>;
 }
 
+const MAX_D1_BOUND_PARAMS = 95;
+const D1_INSERT_RE = /^(INSERT(?:\s+OR\s+IGNORE)?\s+INTO\s+\w+\s*\([^)]+\)\s*VALUES\s*)(\((?:\?\s*,\s*)*\?\))$/i;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Regroupe les INSERT consécutifs identiques en requêtes multi-lignes paramétrées
+ * respectant la limite de paramètres liés par requête de l'API HTTP Cloudflare D1.
+ */
+export function groupD1Statements(statements: readonly SqlStatement[]): SqlStatement[] {
+  const out: SqlStatement[] = [];
+  let i = 0;
+  while (i < statements.length) {
+    const current = statements[i]!;
+    const trimmed = current.sql.trim();
+    const match = D1_INSERT_RE.exec(trimmed);
+    const params = current.params ?? [];
+    if (!match || params.length === 0) {
+      out.push({ sql: trimmed, params });
+      i++;
+      continue;
+    }
+
+    const prefix = match[1]!;
+    const tuple = match[2]!;
+    const paramsPerRow = params.length;
+    const maxRows = Math.max(1, Math.floor(MAX_D1_BOUND_PARAMS / paramsPerRow));
+    const mergedParams: SqlParam[] = [...params];
+    let rowCount = 1;
+    i++;
+
+    while (i < statements.length && rowCount < maxRows) {
+      const next = statements[i]!;
+      const nextParams = next.params ?? [];
+      if (next.sql.trim() !== trimmed || nextParams.length !== paramsPerRow) {
+        break;
+      }
+      mergedParams.push(...nextParams);
+      rowCount++;
+      i++;
+    }
+
+    const tuples = Array.from({ length: rowCount }, () => tuple).join(', ');
+    out.push({ sql: `${prefix}${tuples}`, params: mergedParams });
+  }
+  return out;
+}
+
 /**
  * Adaptateur API HTTPS Cloudflare D1 (utilisé depuis Google Cloud Run Jobs).
  * Suit les métriques réelles `meta.rows_written` et `meta.rows_read` renvoyées par Cloudflare.
+ * Envoie toujours un objet `{ sql, params }` (l'endpoint `/query` refuse les tableaux JSON).
  */
 export class CloudflareD1HttpDb implements SyncDb {
   private readonly endpoint: string;
   private readonly apiToken: string;
   private readonly fetchFn: typeof fetch;
+  private readonly concurrency: number;
   private metrics: DbMetrics = { rowsWritten: 0, rowsRead: 0 };
 
-  constructor(config: D1HttpConfig) {
+  constructor(config: D1HttpConfig & { readonly concurrency?: number }) {
     this.endpoint = `https://api.cloudflare.com/client/v4/accounts/${config.accountId}/d1/database/${config.databaseId}/query`;
     this.apiToken = config.apiToken;
     this.fetchFn = config.fetchImpl ?? fetch;
+    this.concurrency = Math.max(1, config.concurrency ?? 4);
   }
 
   private async postQuery<T>(sql: string, params: readonly SqlParam[]): Promise<{
     rows: T[];
     changes: number;
   }> {
-    const res = await this.fetchFn(this.endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.apiToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ sql, params }),
-    });
+    const maxRetries = 3;
+    let lastError: unknown;
 
-    if (!res.ok) {
-      throw new Error(`Erreur API D1 HTTP ${res.status}`);
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const res = await this.fetchFn(this.endpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${this.apiToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ sql, params }),
+        });
+
+        if (res.status === 429 || res.status >= 500) {
+          throw new Error(`HTTP transitoire D1 ${res.status}`);
+        }
+        if (!res.ok) {
+          const err = new Error(`Erreur API D1 HTTP ${res.status}`);
+          (err as Error & { fatal?: boolean }).fatal = true;
+          throw err;
+        }
+        const payload = (await res.json()) as D1QueryResponse<T>;
+        if (!payload.success || !payload.result?.[0]?.success) {
+          const msg = payload.errors?.map((e) => e.message).join('; ') || 'Échec requête D1';
+          const err = new Error(`Erreur D1 : ${msg}`);
+          (err as Error & { fatal?: boolean }).fatal = true;
+          throw err;
+        }
+        const first = payload.result[0];
+        this.metrics.rowsRead += first.meta?.rows_read ?? 0;
+        this.metrics.rowsWritten += first.meta?.rows_written ?? 0;
+        return {
+          rows: first.results ?? [],
+          changes: first.meta?.changes ?? 0,
+        };
+      } catch (err) {
+        lastError = err;
+        if ((err as { fatal?: boolean }).fatal || attempt === maxRetries) {
+          throw err;
+        }
+        await sleepMs(250 * Math.pow(2, attempt));
+      }
     }
-    const payload = (await res.json()) as D1QueryResponse<T>;
-    if (!payload.success || !payload.result?.[0]?.success) {
-      const msg = payload.errors?.map((e) => e.message).join('; ') || 'Échec requête D1';
-      throw new Error(`Erreur D1 : ${msg}`);
-    }
-    const first = payload.result[0];
-    this.metrics.rowsRead += first.meta?.rows_read ?? 0;
-    this.metrics.rowsWritten += first.meta?.rows_written ?? 0;
-    return {
-      rows: first.results ?? [],
-      changes: first.meta?.changes ?? 0,
-    };
+
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
   }
 
   async query<T = Record<string, unknown>>(
@@ -196,31 +271,10 @@ export class CloudflareD1HttpDb implements SyncDb {
 
   async batch(statements: readonly SqlStatement[]): Promise<void> {
     if (statements.length === 0) return;
-    const chunkSize = 50;
-    for (let i = 0; i < statements.length; i += chunkSize) {
-      const slice = statements.slice(i, i + chunkSize);
-      const res = await this.fetchFn(this.endpoint, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${this.apiToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(
-          slice.map((s) => ({ sql: s.sql, params: s.params ?? [] }))
-        ),
-      });
-      if (!res.ok) {
-        throw new Error(`Erreur batch API D1 HTTP ${res.status}`);
-      }
-      const payload = (await res.json()) as D1QueryResponse<Record<string, unknown>>;
-      if (!payload.success) {
-        const msg = payload.errors?.map((e) => e.message).join('; ') || 'Échec batch D1';
-        throw new Error(`Erreur D1 batch : ${msg}`);
-      }
-      for (const r of payload.result ?? []) {
-        this.metrics.rowsRead += r.meta?.rows_read ?? 0;
-        this.metrics.rowsWritten += r.meta?.rows_written ?? 0;
-      }
+    const grouped = groupD1Statements(statements);
+    for (let i = 0; i < grouped.length; i += this.concurrency) {
+      const slice = grouped.slice(i, i + this.concurrency);
+      await Promise.all(slice.map((s) => this.postQuery(s.sql, s.params ?? [])));
     }
   }
 
