@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Statut & Sources — OpenBDPM</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-row">
+      <a class="brand" href="/">OpenBDPM <span class="brand-badge">V1</span></a>
+      <nav class="nav-links" aria-label="Navigation principale">
+        <a href="/">Accueil</a>
+        <a href="/docs/">Documentation</a>
+        <a href="/playground/">Playground</a>
+        <a href="/status/" aria-current="page">Statut</a>
+        <a href="/changelog/">Changements</a>
+        <a href="/openapi.json">OpenAPI</a>
+        <button id="theme-toggle" type="button">Sombre</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container" style="padding-top:1.5rem;">
+    <h1>Statut du service et fraîcheur des sources</h1>
+    <p>Calculé en temps réel (non mis en cache). Passe automatiquement en <strong>dégradé</strong> après deux cycles horaires manqués (&gt; 130 min).</p>
+
+    <section class="card" id="status-card">
+      <p>Chargement du statut…</p>
+    </section>
+
+    <section class="card">
+      <h2>Les 11 fichiers sources BDPM</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Fichier</th>
+              <th>Date officielle</th>
+              <th>Encodage</th>
+              <th>Lignes publiées</th>
+              <th>Empreinte SHA-256</th>
+            </tr>
+          </thead>
+          <tbody id="sources-body">
+            <tr><td colspan="5">Chargement…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p id="footer-meta"></p>
+      <p>Données : BDPM — Licence Ouverte Etalab v1.0. Service indépendant sans caution officielle.</p>
+    </div>
+  </footer>
+
+  <script src="/assets/app.js"></script>
+  <script>
+    (function () {
+      const esc = window.OpenBDPM.escapeHtml;
+      Promise.all([
+        fetch('/v1/status').then((r) => r.json()),
+        fetch('/v1/sources').then((r) => r.json()),
+      ]).then(([st, src]) => {
+        const d = st.data || {};
+        const cls = d.etat === 'ok' ? 'pill-ok' : (d.etat === 'degrade' ? 'pill-warn' : 'pill-err');
+        document.getElementById('status-card').innerHTML = `
+          <p><span class="pill ${cls}">État : ${esc(d.etat || 'inconnu')}</span>
+             <span class="pill">Version active : ${esc(d.versionActive ?? 'aucune')}</span>
+             <span class="pill">Retard : ${d.retardSecondes !== null ? d.retardSecondes + ' s' : 'n/a'}</span>
+          </p>
+          <p>${esc(d.message || '')}</p>
+          <div class="table-wrap">
+            <table>
+              <tbody>
+                <tr><th>Dernière tentative</th><td>${esc(d.derniereTentative || 'jamais')} (${esc(d.statutDerniereTentative || '-')})</td></tr>
+                <tr><th>Dernier contrôle réussi</th><td>${esc(d.dernierControleReussi || 'jamais')}</td></tr>
+                <tr><th>Dernier changement publié</th><td>${esc(d.dernierChangementPublie || 'jamais')}</td></tr>
+              </tbody>
+            </table>
+          </div>
+        `;
+        const rows = Array.isArray(src.data) ? src.data : [];
+        const tbody = document.getElementById('sources-body');
+        if (rows.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="5">Aucune source publiée pour le moment.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = rows.map((s) => `
+          <tr>
+            <td><code>${esc(s.filename)}</code></td>
+            <td>${esc(s.officialDate || 'non précisée')}</td>
+            <td>${esc(s.encoding)}</td>
+            <td>${esc(s.parsedRows)}</td>
+            <td><code>${esc((s.sha256 || '').slice(0, 16))}…</code></td>
+          </tr>
+        `).join('');
+      }).catch(() => {
+        document.getElementById('status-card').innerHTML = '<p class="pill pill-err">Erreur lors du chargement du statut.</p>';
+      });
+    })();
+  </script>
+</body>
+</html>

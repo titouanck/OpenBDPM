@@ -1,0 +1,42 @@
+{
+  "displayName": "OpenBDPM — Échec ou absence de contrôle (> 130 min)",
+  "documentation": {
+    "content": "Alerte indépendante du job Cloud Run : se déclenche si une exécution échoue OU si aucune exécution réussie n'est observée depuis 130 minutes (2 cycles horaires manqués).",
+    "mimeType": "text/markdown"
+  },
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "Exécution Cloud Run Job échouée",
+      "conditionThreshold": {
+        "filter": "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"openbdpm-sync\" AND metric.type=\"run.googleapis.com/job/completed_execution_count\" AND metric.labels.result=\"failed\"",
+        "comparison": "COMPARISON_GT",
+        "thresholdValue": 0,
+        "duration": "60s",
+        "aggregations": [
+          {
+            "alignmentPeriod": "3600s",
+            "perSeriesAligner": "ALIGN_SUM"
+          }
+        ]
+      }
+    },
+    {
+      "displayName": "Absence d'exécution réussie (> 130 min)",
+      "conditionAbsent": {
+        "filter": "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"openbdpm-sync\" AND metric.type=\"run.googleapis.com/job/completed_execution_count\" AND metric.labels.result=\"succeeded\"",
+        "duration": "7800s",
+        "aggregations": [
+          {
+            "alignmentPeriod": "300s",
+            "perSeriesAligner": "ALIGN_SUM"
+          }
+        ]
+      }
+    }
+  ],
+  "enabled": true,
+  "alertStrategy": {
+    "autoClose": "86400s"
+  }
+}

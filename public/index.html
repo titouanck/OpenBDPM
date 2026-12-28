@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpenBDPM — API publique gratuite des médicaments (France)</title>
+  <meta name="description" content="API française gratuite et sans clé pour la Base de Données Publique des Médicaments (BDPM)." />
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-row">
+      <a class="brand" href="/">OpenBDPM <span class="brand-badge">V1</span></a>
+      <nav class="nav-links" aria-label="Navigation principale">
+        <a href="/" aria-current="page">Accueil</a>
+        <a href="/docs/">Documentation</a>
+        <a href="/playground/">Playground</a>
+        <a href="/status/">Statut</a>
+        <a href="/changelog/">Changements</a>
+        <a href="/openapi.json">OpenAPI</a>
+        <button id="theme-toggle" type="button" aria-label="Changer de thème">Sombre</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <h1>API publique française des médicaments, en deux requêtes</h1>
+      <p>
+        Gratuite, sans compte ni clé API, basée exclusivement sur les 11 fichiers officiels de la
+        <a href="https://base-donnees-publique.medicaments.gouv.fr/telechargement" target="_blank" rel="noopener">Base de Données Publique des Médicaments (BDPM)</a>.
+      </p>
+      <div class="notice">
+        <strong>Service indépendant :</strong> aucune caution officielle de l’ANSM, de la HAS ou de l’Assurance Maladie.
+        OpenBDPM <strong>ne vérifie pas une ordonnance</strong> et l’absence de signalement de rupture ne garantit aucun stock.
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="search-heading">
+      <h2 id="search-heading">Essayer en direct</h2>
+      <p>Recherchez un nom, une substance ou un code exact (CIS, CIP7, CIP13), puis ouvrez sa fiche complète.</p>
+      <form id="live-search-form" class="search-bar">
+        <label class="sr-only" for="search-input">Rechercher un médicament</label>
+        <input id="search-input" type="search" value="doliprane" placeholder="ex. doliprane, paracetamol, 60234100" />
+        <button class="btn-primary" type="submit">Rechercher</button>
+        <button id="copy-request-btn" type="button">Copier la requête</button>
+      </form>
+      <div id="search-results" style="margin-top:0.85rem;"></div>
+
+      <div class="tabs" role="tablist" aria-label="Exemples de code">
+        <button type="button" data-lang="curl" class="active">cURL</button>
+        <button type="button" data-lang="js">JavaScript</button>
+        <button type="button" data-lang="ts">TypeScript</button>
+        <button type="button" data-lang="python">Python</button>
+      </div>
+      <pre id="code-snippet"><code></code></pre>
+      <details style="margin-top:0.75rem;">
+        <summary style="cursor:pointer;font-weight:600;">Voir la réponse JSON complète</summary>
+        <pre id="json-output"><code></code></pre>
+      </details>
+    </section>
+
+    <section class="grid-2">
+      <article class="card">
+        <h2>Parcours en 2 requêtes</h2>
+        <pre><code>1. GET /v1/medicaments?search=doliprane
+2. GET /v1/medicaments/60234100</code></pre>
+        <p>Exports complets servis en flux depuis R2 :
+          <a href="/v1/export?format=json">JSON</a> ·
+          <a href="/v1/export?format=csv">CSV (ZIP)</a> ·
+          <a href="/v1/export?format=sqlite">SQLite</a>
+        </p>
+      </article>
+      <article class="card">
+        <h2>Licences & attribution</h2>
+        <p><strong>Code source :</strong> licence MIT (libre réutilisation du code).</p>
+        <p><strong>Données :</strong> Licence Ouverte Etalab v1.0 — source obligatoire
+          <a href="https://base-donnees-publique.medicaments.gouv.fr/" target="_blank" rel="noopener">BDPM</a>
+          avec date de mise à jour (incluse dans chaque réponse API et chaque export).
+        </p>
+      </article>
+    </section>
+
+    <section class="card" aria-labelledby="glossary-heading">
+      <h2 id="glossary-heading">Glossaire</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Sigle</th><th>Signification</th></tr></thead>
+          <tbody>
+            <tr><td><strong>CIS</strong></td><td>Code Identifiant de Spécialité (identifiant principal d’un médicament, 8 chiffres conservés en chaîne).</td></tr>
+            <tr><td><strong>CIP7 / CIP13</strong></td><td>Code Identifiant de Présentation (identifie une boîte / conditionnement précis).</td></tr>
+            <tr><td><strong>AMM</strong></td><td>Autorisation de Mise sur le Marché (statut, type de procédure et date).</td></tr>
+            <tr><td><strong>SMR</strong></td><td>Service Médical Rendu évalué par la HAS (Important, Modéré, Faible, Insuffisant...).</td></tr>
+            <tr><td><strong>ASMR</strong></td><td>Amélioration du Service Médical Rendu (de I majeure à V inexistante).</td></tr>
+            <tr><td><strong>MITM</strong></td><td>Médicament d’Intérêt Thérapeutique Majeur (liste ANSM avec code ATC lorsque fourni).</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p id="footer-meta">Chargement du statut…</p>
+      <p>
+        Source officielle : <a href="https://base-donnees-publique.medicaments.gouv.fr/telechargement" target="_blank" rel="noopener">base-donnees-publique.medicaments.gouv.fr</a> ·
+        <a href="https://base-donnees-publique.medicaments.gouv.fr/docs/telechargement/licence_bdpm.pdf" target="_blank" rel="noopener">Licence Ouverte Etalab v1.0</a>.
+      </p>
+    </div>
+  </footer>
+
+  <script src="/assets/app.js"></script>
+  <script>
+    (function () {
+      let currentLang = 'curl';
+      let currentUrl = location.origin + '/v1/medicaments?search=doliprane';
+      const form = document.getElementById('live-search-form');
+      const input = document.getElementById('search-input');
+      const resultsEl = document.getElementById('search-results');
+      const jsonEl = document.querySelector('#json-output code');
+      const snippetEl = document.querySelector('#code-snippet code');
+      const copyBtn = document.getElementById('copy-request-btn');
+
+      function renderSnippet() {
+        const snippets = window.OpenBDPM.buildSnippets(currentUrl);
+        snippetEl.textContent = snippets[currentLang] || snippets.curl;
+      }
+
+      async function fetchJson(path) {
+        currentUrl = location.origin + path;
+        renderSnippet();
+        resultsEl.innerHTML = '<p>Chargement…</p>';
+        try {
+          const res = await fetch(path);
+          const data = await res.json();
+          jsonEl.textContent = JSON.stringify(data, null, 2);
+          if (!res.ok) {
+            resultsEl.innerHTML = `<p class="pill pill-err">${window.OpenBDPM.escapeHtml(data.error?.message || 'Erreur API')}</p>`;
+            return;
+          }
+          if (Array.isArray(data.data)) {
+            if (data.data.length === 0) {
+              resultsEl.innerHTML = '<p>Aucun résultat pour cette recherche.</p>';
+              return;
+            }
+            resultsEl.innerHTML = data.data.slice(0, 8).map((item) => `
+              <div class="result-item">
+                <div>
+                  <strong>${window.OpenBDPM.escapeHtml(item.denomination)}</strong><br/>
+                  <span class="pill">CIS ${window.OpenBDPM.escapeHtml(item.cis)}</span>
+                  <span class="pill">${window.OpenBDPM.escapeHtml(item.formePharmaceutique || '')}</span>
+                  ${item.ruptureEnCours ? '<span class="pill pill-err">Rupture</span>' : ''}
+                  ${item.estMitm ? '<span class="pill pill-warn">MITM</span>' : ''}
+                </div>
+                <button type="button" data-cis="${window.OpenBDPM.escapeHtml(item.cis)}">Ouvrir la fiche</button>
+              </div>
+            `).join('');
+            resultsEl.querySelectorAll('button[data-cis]').forEach((btn) => {
+              btn.addEventListener('click', () => fetchJson('/v1/medicaments/' + encodeURIComponent(btn.dataset.cis)));
+            });
+          } else if (data.data && data.data.cis) {
+            const m = data.data;
+            resultsEl.innerHTML = `
+              <div class="result-item">
+                <div>
+                  <strong>${window.OpenBDPM.escapeHtml(m.denomination)}</strong><br/>
+                  <span class="pill pill-ok">CIS ${window.OpenBDPM.escapeHtml(m.cis)}</span>
+                  <span class="pill">${(m.presentations || []).length} présentation(s)</span>
+                  <span class="pill">${(m.avisHas || []).length} dossier(s) HAS</span>
+                  <span class="pill">${(m.disponibilites || []).length} signalement(s)</span>
+                </div>
+                <button type="button" id="back-to-search">Retour à la recherche</button>
+              </div>
+            `;
+            document.getElementById('back-to-search').addEventListener('click', () => {
+              fetchJson('/v1/medicaments?search=' + encodeURIComponent(input.value.trim() || 'doliprane'));
+            });
+            document.querySelector('details').open = true;
+          }
+        } catch (err) {
+          resultsEl.innerHTML = '<p class="pill pill-err">Impossible de joindre l’API locale.</p>';
+        }
+      }
+
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const q = input.value.trim();
+        if (!q) return;
+        fetchJson('/v1/medicaments?search=' + encodeURIComponent(q));
+      });
+
+      copyBtn.addEventListener('click', () => window.OpenBDPM.copyText(currentUrl, copyBtn));
+
+      document.querySelectorAll('.tabs button[data-lang]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.tabs button[data-lang]').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          currentLang = btn.dataset.lang;
+          renderSnippet();
+        });
+      });
+
+      renderSnippet();
+      fetchJson('/v1/medicaments?search=doliprane');
+    })();
+  </script>
+</body>
+</html>

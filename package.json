@@ -1,0 +1,42 @@
+{
+  "name": "openbdpm",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "API publique gratuite et sans clé pour la Base de Données Publique des Médicaments (BDPM)",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "dev": "wrangler dev --local",
+    "build": "tsc -p tsconfig.sync.json",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.sync.json --noEmit",
+    "types": "wrangler types",
+    "test": "vitest run",
+    "test:real": "vitest run --config vitest.real.config.ts",
+    "db:migrate:local": "wrangler d1 migrations apply openbdpm --local",
+    "db:migrate:remote": "wrangler d1 migrations apply openbdpm --remote",
+    "sync": "tsx src/sync/cli.ts sync",
+    "sync:replay": "tsx src/sync/cli.ts replay",
+    "sync:rollback": "tsx src/sync/cli.ts rollback",
+    "sync:status": "tsx src/sync/cli.ts status",
+    "audit:bdpm": "tsx src/sync/cli.ts audit",
+    "deploy:dry-run": "wrangler deploy --dry-run",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1197.0",
+    "fflate": "^0.8.4",
+    "hono": "^4.13.28",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260702.1",
+    "@types/node": "^22.20.8",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7",
+    "wrangler": "^4.177.0"
+  }
+}

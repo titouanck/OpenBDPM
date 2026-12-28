@@ -1,0 +1,25 @@
+# Build multi-stage reproductible pour le job privé OpenBDPM (Google Cloud Run Jobs)
+FROM node:22.13-alpine AS builder
+WORKDIR /app
+
+COPY package.json package-lock.json tsconfig.sync.json ./
+RUN npm ci
+
+COPY src/shared ./src/shared
+COPY src/sync ./src/sync
+RUN npm run build && npm prune --omit=dev
+
+FROM node:22.13-alpine AS runner
+WORKDIR /app
+ENV NODE_ENV=production
+
+# Utilisateur non-root dédié
+RUN addgroup -S openbdpm && adduser -S openbdpm -G openbdpm
+
+COPY --from=builder /app/package.json ./package.json
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/dist ./dist
+
+USER openbdpm
+ENTRYPOINT ["node", "dist/sync/cli.js"]
+CMD ["sync"]

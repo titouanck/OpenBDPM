@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Documentation OpenAPI — OpenBDPM</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+  <style>
+    .scalar-wrap { min-height: calc(100vh - 64px); }
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-row">
+      <a class="brand" href="/">OpenBDPM <span class="brand-badge">V1</span></a>
+      <nav class="nav-links" aria-label="Navigation principale">
+        <a href="/">Accueil</a>
+        <a href="/docs/" aria-current="page">Documentation</a>
+        <a href="/playground/">Playground</a>
+        <a href="/status/">Statut</a>
+        <a href="/changelog/">Changements</a>
+        <a href="/openapi.json">OpenAPI JSON</a>
+        <button id="theme-toggle" type="button">Sombre</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="scalar-wrap">
+    <script
+      id="api-reference"
+      data-url="/openapi.json"
+      data-configuration='{"theme":"kepler","layout":"modern","hideModels":false}'></script>
+    <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.89.0/dist/browser/standalone.js"></script>
+    <noscript>
+      <div class="container card" style="margin-top:1rem;">
+        <p>JavaScript est requis pour afficher Scalar. Consultez directement la spécification : <a href="/openapi.json">/openapi.json</a>.</p>
+      </div>
+    </noscript>
+  </main>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>
