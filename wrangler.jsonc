@@ -11,11 +11,17 @@
     "not_found_handling": "404-page",
     "run_worker_first": ["/v1/*", "/openapi.json"]
   },
+  "routes": [
+    {
+      "pattern": "openbdpm.korch.app",
+      "custom_domain": true
+    }
+  ],
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "openbdpm",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "c32b226f-fea5-4241-bf4b-1be272633b18",
       "migrations_dir": "migrations"
     }
   ],
@@ -26,7 +32,7 @@
     }
   ],
   "vars": {
-    "PUBLIC_API_URL": "http://localhost:8787",
+    "PUBLIC_API_URL": "https://openbdpm.korch.app",
     "RATE_LIMIT_PER_MIN": "90",
     "EXPORT_RATE_LIMIT_PER_MIN": "10",
     "CACHE_TTL_SECONDS": "300"
