@@ -20,7 +20,7 @@ async function renderStatus(status) {
   const metrics = [
     ['Dernier contrôle réussi', date(data.dernierControleReussi)],
     ['Dernière publication', date(data.dernierChangementPublie)],
-    ['Version des données', data.versionActive ?? 'Aucune'],
+    ['Mise à jour des données', data.versionActive ? 'n° ' + data.versionActive : 'Aucune'],
     ['Dernière tentative', date(data.derniereTentative)],
     ['Résultat', attempts[data.statutDerniereTentative] || 'Inconnu'],
     ['Cycles manqués estimés', data.cyclesManquesEstimes ?? 'Inconnu'],

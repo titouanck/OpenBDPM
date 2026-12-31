@@ -20,7 +20,7 @@ async function load(page) {
       const label = item.cis ? `<a href="/?cis=${encodeURIComponent(item.cis)}#explorer">${esc(summary)}</a>` : esc(summary);
       return `<article>
         <div><strong>${label}</strong>
-          <small><span class="flag">${esc(changes[item.typeChangement] || item.typeChangement)}</span> Version ${esc(item.version)}</small>
+          <small><span class="flag">${esc(changes[item.typeChangement] || item.typeChangement)}</span> Mise à jour n° ${esc(item.version)}</small>
         </div>
         <div>${date(item.dateOfficielle)}<small>Date officielle</small></div>
         <div>${date(item.dateDetection)}<small>Détection</small></div>
