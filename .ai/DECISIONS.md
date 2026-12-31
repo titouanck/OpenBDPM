@@ -8,3 +8,6 @@
 
 ## 2026-12-31 — Remplissage initial D1 étalé sur 5 jours (plafond 85k/jour)
 - Le chargement initial demande ~398 200 écritures D1 vs quota gratuit de 100 000/jour. Plafond `D1_DAILY_WRITE_BUDGET=85000` avec reprise par curseur dans `sync_progress` pour rester à 0 € (alternativement levable 1 fois via Workers Paid 5 $).
+
+## 2026-12-31 — Plafond D1 relevé à 1 000 000 écritures/jour
+- Le plan Cloudflare payant (50 M écritures/mois incluses) rend le plafond de 85 000 inutile pour l'instant. Variable posée sur le job Scaleway, défaut du code inchangé (85 000). À rediscuter après la v1, et impérativement avant un retour au plan gratuit (~30/01/2027).
