@@ -1,5 +1,5 @@
 # OpenBDPM — passation du 31/12/2026, 15 h 47 UTC
-- En ligne https://openbdpm.korch.app — Worker a593a347-7182-4c7f-baa9-3cb765676137, D1 rév. 1. Site, API et synchro relus et commités sur la branche `claude/project-thread-70tyse`, à fusionner dans main.
+- En ligne https://openbdpm.korch.app — Worker a593a347-7182-4c7f-baa9-3cb765676137, D1 rév. 1. Site, API et synchro relus, commités et poussés sur `main`.
 - Cycle 15:42 UTC exécuté (15 s, 11 sources). Vrai changement détecté : presentations 20 927 → 20 903, disponibilites 712 → 706. Rév. 2 en `staging`, `paused_budget` avant toute écriture de données (647k écritures le 31/12 vs plafond 85k). Verrou libéré.
 - PRIORITÉ — reprise attendue au cycle de 00:42 UTC le 01/01. `/v1/status` passera en `degrade` vers 16:55 UTC (contrôle réussi > 130 min) sans panne, et check-public.mjs échouera d'ici là. Ensuite vérifier rév. 2 active, journal `changes` sans doublons, historique CIS, 3 exports, retour à `ok`. Aucun lancement manuel ni hausse du plafond sans accord.
 - Revalidé — typecheck, build, dry-run, tests unitaires et 8 réels, check-public (35 appels, 18 routes) en production et en local. Aucun problème bloquant à la revue Git, pas de secret repéré.
