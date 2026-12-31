@@ -1,5 +1,6 @@
 # OpenBDPM — passation du 31/12/2026, 16 h 19 UTC
-- En ligne https://openbdpm.korch.app — Worker 5118c408-a20b-4bb2-8412-b64e16ba4c10, D1 rév. 2. Site, API et synchro relus, commités et poussés sur `main`.
+- En ligne https://openbdpm.korch.app — Worker cb56ddb7-b221-41fb-a0f2-82a8e09ddfcf, D1 rév. 2. Site, API et synchro relus, commités et poussés sur `main`.
+- Nouveau logo « capsule tramée » en ligne et contrôlé : `public/assets/logo.svg` (masque CSS de `.brand-mark` + icône) et `favicon.png`. Commité sur `claude/project-thread-hvrbt9`, pas encore sur `main` : ne pas redéployer depuis `main` avant fusion, l'ancien logo reviendrait.
 - Rév. 2 publiée à 16:10:45 UTC par lancement manuel demandé par Titouan (60 s, 494 écritures, 498 599 lectures) : presentations 20 927 → 20 903, disponibilites 712 → 706. Première mise à jour réelle, reprise après pause comprise.
 - Contrôlé — bascule 1 → 2, journal de 88 changements sans doublon et cohérent avec les lignes MVCC, historique CIS, 3 exports (SHA-256, effectifs, intégrité SQLite), 18 routes, `/v1/status` à `ok`. Plafond du job à `D1_DAILY_WRITE_BUDGET=1000000` : ne pas remettre 85 000 sans en rediscuter avec Titouan après la v1.
 - Revalidé — typecheck, build, dry-run, tests unitaires et 8 réels, check-public (35 appels, 18 routes) en production et en local. Aucun problème bloquant à la revue Git, pas de secret repéré.
