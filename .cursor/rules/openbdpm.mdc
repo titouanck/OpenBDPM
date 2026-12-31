@@ -1,0 +1,6 @@
+---
+description: Instructions globales et mémoire partagée du projet OpenBDPM
+alwaysApply: true
+---
+
+Lis et suis `AGENTS.md` et `docs/MEMORY.md` au début de chaque session. Mets à jour `docs/MEMORY.md` après tout changement important (code, infra, déploiement ou décision).
