@@ -1,4 +1,8 @@
 import { z } from 'zod';
+import { isValidIsoDate, normalizeText, tokenize } from './normalize.js';
+
+const filterText = z.string().trim().min(1).max(120)
+  .refine(value => normalizeText(value).length > 0, 'Saisissez au moins une lettre ou un chiffre.');
 
 export const ALLOWED_MEDICAMENT_FIELDS = [
   'cis',
@@ -43,7 +47,7 @@ export const paginationQuerySchema = z.object({
 });
 
 export const medicamentsQuerySchema = paginationQuerySchema.extend({
-  search: z.string().trim().min(1).max(120).optional(),
+  search: filterText.optional(),
   cis: z
     .string()
     .trim()
@@ -55,8 +59,8 @@ export const medicamentsQuerySchema = paginationQuerySchema.extend({
     )
     .refine((val) => val.split(',').length <= 50, 'Maximum 50 codes CIS par requête')
     .optional(),
-  substance: z.string().trim().min(1).max(120).optional(),
-  forme: z.string().trim().min(1).max(120).optional(),
+  substance: filterText.optional(),
+  forme: filterText.optional(),
   voie: z.string().trim().min(1).max(80).optional(),
   remboursement: booleanParamSchema.optional(),
   commercialisation: booleanParamSchema.optional(),
@@ -86,7 +90,11 @@ export const medicamentsQuerySchema = paginationQuerySchema.extend({
         .every((f) => (ALLOWED_MEDICAMENT_INCLUDES as readonly string[]).includes(f));
     }, `Inclusions autorisées : ${ALLOWED_MEDICAMENT_INCLUDES.join(', ')}`),
   sort: z.enum(ALLOWED_MEDICAMENT_SORTS).optional(),
-});
+}).refine(
+  // Garder de la marge pour les filtres cumulés et les variantes de dosage sur D1.
+  ({ search, substance }) => tokenize(search ?? '').length + tokenize(substance ?? '').length <= 12,
+  'Maximum 12 termes pour la recherche et la substance réunies.'
+);
 
 export const cisParamSchema = z
   .string()
@@ -108,7 +116,11 @@ export const changementsQuerySchema = paginationQuerySchema.extend({
     .string()
     .trim()
     .refine(
-      (v) => /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}(\.\d+)?Z)?$/.test(v) || /^\d+$/.test(v),
+      (v) => {
+        if (/^\d+$/.test(v)) return Number.isSafeInteger(Number(v));
+        return isValidIsoDate(v.slice(0, 10)) &&
+          (v.length === 10 || /^T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d+)?Z$/.test(v.slice(10)));
+      },
       'Paramètre since invalide (date ISO YYYY-MM-DD, horodatage UTC ou numéro de révision)'
     )
     .optional(),
@@ -136,16 +148,16 @@ export const infosImportantesQuerySchema = paginationQuerySchema.extend({
 });
 
 export const mitmQuerySchema = paginationQuerySchema.extend({
-  atc: z.string().trim().min(1).max(10).optional(),
+  atc: z.string().trim().regex(/^[A-Za-z0-9]{1,10}$/).optional(),
   cis: z.string().trim().regex(/^\d{6,10}$/).optional(),
 });
 
 export const substancesQuerySchema = paginationQuerySchema.extend({
-  search: z.string().trim().min(1).max(120).optional(),
+  search: filterText.optional(),
 });
 
 export const generiquesQuerySchema = paginationQuerySchema.extend({
-  search: z.string().trim().min(1).max(120).optional(),
+  search: filterText.optional(),
 });
 
 // Schémas de sortie pour documentation et vérification de contrat.

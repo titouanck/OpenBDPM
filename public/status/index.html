@@ -1,108 +1,69 @@
 <!doctype html>
 <html lang="fr">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Statut & Sources — OpenBDPM</title>
-  <link rel="stylesheet" href="/assets/styles.css" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Statut de l’API et sources — OpenBDPM</title>
+  <meta name="description" content="Vérifiez l’état du service, les derniers contrôles et les dates officielles des onze fichiers de la BDPM.">
+  <link rel="icon" href="/assets/capsule.png">
+  <link rel="preload" href="/assets/geist.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    try {
+      const mode = localStorage.getItem('openbdpm_theme');
+      if (mode === 'light' || mode === 'dark') document.documentElement.dataset.theme = mode;
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script type="module" src="/assets/status.js"></script>
 </head>
 <body>
+  <a class="skip" href="#contenu">Aller au contenu</a>
   <header class="site-header">
     <div class="container nav-row">
-      <a class="brand" href="/">OpenBDPM <span class="brand-badge">V1</span></a>
-      <nav class="nav-links" aria-label="Navigation principale">
+      <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span>OpenBDPM</a>
+      <nav id="navigation" aria-label="Navigation principale">
         <a href="/">Accueil</a>
         <a href="/docs/">Documentation</a>
         <a href="/playground/">Playground</a>
-        <a href="/status/" aria-current="page">Statut</a>
-        <a href="/changelog/">Changements</a>
-        <a href="/openapi.json">OpenAPI</a>
-        <button id="theme-toggle" type="button">Sombre</button>
+        <a href="/changelog/">Journal</a>
+        <a href="/status/" aria-current="page"><span class="dot"></span>Statut</a>
       </nav>
+      <div class="actions">
+        <a href="/openapi.json" class="spec">OpenAPI <i data-icon="external"></i></a>
+        <button id="theme-toggle" class="icon" type="button" aria-label="Changer de thème"></button>
+        <button id="menu" class="icon" type="button" aria-expanded="false" aria-controls="navigation" aria-label="Menu"><i data-icon="menu"></i></button>
+      </div>
     </div>
   </header>
-
-  <main class="container" style="padding-top:1.5rem;">
-    <h1>Statut du service et fraîcheur des sources</h1>
-    <p>Calculé en temps réel (non mis en cache). Passe automatiquement en <strong>dégradé</strong> après deux cycles horaires manqués (&gt; 130 min).</p>
-
-    <section class="card" id="status-card">
-      <p>Chargement du statut…</p>
-    </section>
-
-    <section class="card">
-      <h2>Les 11 fichiers sources BDPM</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Fichier</th>
-              <th>Date officielle</th>
-              <th>Encodage</th>
-              <th>Lignes publiées</th>
-              <th>Empreinte SHA-256</th>
-            </tr>
-          </thead>
-          <tbody id="sources-body">
-            <tr><td colspan="5">Chargement…</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-  </main>
-
-  <footer class="site-footer">
+  <main id="contenu">
+    <div class="intro container">
+      <h1>Statut du service</h1>
+      <p>OpenBDPM vérifie les sources toutes les heures. Le service passe en mode dégradé si le dernier contrôle échoue ou après 130 minutes sans contrôle réussi.</p>
+    </div>
     <div class="container">
-      <p id="footer-meta"></p>
-      <p>Données : BDPM — Licence Ouverte Etalab v1.0. Service indépendant sans caution officielle.</p>
+      <section class="panel">
+        <div class="row">
+          <h2 id="state" role="status">Vérification en cours…</h2>
+          <button id="refresh"><i data-icon="refresh"></i>Actualiser</button>
+        </div>
+        <dl id="metrics"></dl>
+      </section>
+      <section class="section">
+        <div class="row"><h2>Fichiers sources</h2><a href="/v1/sources">Métadonnées JSON <i data-icon="external"></i></a></div>
+        <p>La date officielle de chaque fichier peut différer de la date de publication sur OpenBDPM.</p>
+        <div class="panel records" id="sources" aria-live="polite">Chargement…</div>
+      </section>
+    </div>
+  </main>
+  <footer>
+    <div class="container">
+      <div class="row">
+        <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span>OpenBDPM</a>
+        <a id="health" href="/status/"><span class="dot"></span><span>Statut de l’API</span></a>
+      </div>
+      <p>Source des données · <a href="https://base-donnees-publique.medicaments.gouv.fr/telechargement">Base de données publique des médicaments</a> · <a href="https://base-donnees-publique.medicaments.gouv.fr/docs/telechargement/licence_bdpm.pdf">Licence Ouverte Etalab 1.0</a> · Code sous licence MIT</p>
+      <p>Service indépendant, sans caution officielle de l’ANSM, de la HAS ou de l’Assurance Maladie. OpenBDPM ne vérifie pas les ordonnances. L’absence de signalement de rupture ne garantit aucun stock.</p>
     </div>
   </footer>
-
-  <script src="/assets/app.js"></script>
-  <script>
-    (function () {
-      const esc = window.OpenBDPM.escapeHtml;
-      Promise.all([
-        fetch('/v1/status').then((r) => r.json()),
-        fetch('/v1/sources').then((r) => r.json()),
-      ]).then(([st, src]) => {
-        const d = st.data || {};
-        const cls = d.etat === 'ok' ? 'pill-ok' : (d.etat === 'degrade' ? 'pill-warn' : 'pill-err');
-        document.getElementById('status-card').innerHTML = `
-          <p><span class="pill ${cls}">État : ${esc(d.etat || 'inconnu')}</span>
-             <span class="pill">Version active : ${esc(d.versionActive ?? 'aucune')}</span>
-             <span class="pill">Retard : ${d.retardSecondes !== null ? d.retardSecondes + ' s' : 'n/a'}</span>
-          </p>
-          <p>${esc(d.message || '')}</p>
-          <div class="table-wrap">
-            <table>
-              <tbody>
-                <tr><th>Dernière tentative</th><td>${esc(d.derniereTentative || 'jamais')} (${esc(d.statutDerniereTentative || '-')})</td></tr>
-                <tr><th>Dernier contrôle réussi</th><td>${esc(d.dernierControleReussi || 'jamais')}</td></tr>
-                <tr><th>Dernier changement publié</th><td>${esc(d.dernierChangementPublie || 'jamais')}</td></tr>
-              </tbody>
-            </table>
-          </div>
-        `;
-        const rows = Array.isArray(src.data) ? src.data : [];
-        const tbody = document.getElementById('sources-body');
-        if (rows.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="5">Aucune source publiée pour le moment.</td></tr>';
-          return;
-        }
-        tbody.innerHTML = rows.map((s) => `
-          <tr>
-            <td><code>${esc(s.filename)}</code></td>
-            <td>${esc(s.officialDate || 'non précisée')}</td>
-            <td>${esc(s.encoding)}</td>
-            <td>${esc(s.parsedRows)}</td>
-            <td><code>${esc((s.sha256 || '').slice(0, 16))}…</code></td>
-          </tr>
-        `).join('');
-      }).catch(() => {
-        document.getElementById('status-card').innerHTML = '<p class="pill pill-err">Erreur lors du chargement du statut.</p>';
-      });
-    })();
-  </script>
 </body>
 </html>

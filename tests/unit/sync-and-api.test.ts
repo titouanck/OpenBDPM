@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -162,6 +162,52 @@ describe('End-to-end sync engine + Worker API', () => {
     db.close();
   });
 
+  it('recovers after a rejected source and excludes simultaneous runs', async () => {
+    const db = createTestDb(sqlitePath);
+    const opts = { mode: 'replay' as const, db, storage, localRawDir: rawDir, allowSmallFixture: true };
+    writeMinimalFixture(rawDir, { 'CIS_bdpm.txt': 'corrompu\n' });
+    expect((await runSync({...opts, allowSmallFixture: false})).status).toBe('failed');
+    expect(await db.query("SELECT job_id FROM sync_progress WHERE status='in_progress'")).toEqual([]);
+    writeMinimalFixture(rawDir);
+    const results = await Promise.all([runSync(opts), runSync(opts)]);
+    expect(results.map(r => r.status).sort()).toEqual(['completed', 'locked']);
+    expect(await db.query('SELECT active_rev FROM active_pointer')).toEqual([{active_rev: 1}]);
+    db.close();
+  });
+
+  it('keeps the complete change history across timeouts and retried writes', async () => {
+    const db = createTestDb(sqlitePath);
+    const opts = { mode: 'replay' as const, db, storage, localRawDir: rawDir, allowSmallFixture: true, batchSize: 1 };
+    expect((await runSync(opts)).status).toBe('completed');
+    const file = join(rawDir, 'CIS_CIP_bdpm.txt');
+    const lines = readFileSync(file, 'utf8').trimEnd().split('\n');
+    writeFileSync(file, lines.slice(0, 2).join('\n').replace('3,20', '3,50') + '\n');
+    const execute = db.execute.bind(db);
+    let interrupted = false;
+    db.execute = async (sql, params) => {
+      const result = await execute(sql, params);
+      if (!interrupted && sql.includes('INSERT INTO changes') && params?.[1] === 'presentation') {
+        interrupted = true;
+        await execute(sql, params); // réponse réseau perdue, écriture rejouée
+        throw new Error('test interruption');
+      }
+      return result;
+    };
+    expect((await runSync(opts)).status).toBe('failed');
+    const env = makeWorkerEnv(sqlitePath, storage);
+    const history = () => app.request('/v1/changements?since=2', {}, env).then(res => res.json());
+    expect(await history()).toMatchObject({data: []});
+    expect((await runSync(opts)).status).toBe('completed');
+    const events = await history() as {data: unknown[]};
+    expect(events.data).toHaveLength(3);
+    expect(events.data).toEqual(expect.arrayContaining([
+      expect.objectContaining({cis: '63000003', typeEntite: 'medicament', typeChangement: 'updated'}),
+      expect.objectContaining({cis: '60234100', typeEntite: 'presentation', typeChangement: 'updated', resume: expect.objectContaining({ prixPublicEuro: '3.50' })}),
+      expect.objectContaining({cis: '63000003', typeEntite: 'presentation', typeChangement: 'removed'}),
+    ]));
+    db.close();
+  });
+
   it('pauses cleanly on low D1 write budget and resumes to completion', async () => {
     const db = createTestDb(sqlitePath);
     const p1 = await runSync({
@@ -239,6 +285,51 @@ describe('End-to-end sync engine + Worker API', () => {
     const oa = await (await app.request('/openapi.json', {}, env)).json() as { openapi: string; paths: Record<string, unknown> };
     expect(oa.openapi).toBe('3.1.0');
     expect(Object.keys(oa.paths)).toContain('/v1/medicaments');
+  });
+
+  it('rejects invalid filters before querying D1', async () => {
+    const env = makeWorkerEnv(sqlitePath, storage);
+    for (const path of [
+      'medicaments?search=---', 'substances?search=%25', 'generiques?search=...',
+      'medicaments?search=' + 'mot+'.repeat(30), 'mitm?atc=%25',
+      'changements?since=2026-02-29', 'changements?since=2026-04-04T29:00:00Z',
+      'changements?since=' + '9'.repeat(320),
+    ]) {
+      const res = await app.request('/v1/' + path, {}, env);
+      expect(res.status, path).toBe(400);
+      expect(await res.json()).toMatchObject({ error: { code: 'INVALID_PARAMS' } });
+    }
+  });
+
+  it('paginates only compatible quantities and preserves filters after typo correction', async () => {
+    const db = createTestDb(sqlitePath);
+    await runSync({mode: 'replay', db, storage, localRawDir: rawDir, allowSmallFixture: true});
+    db.close();
+    const env = makeWorkerEnv(sqlitePath, storage);
+    async function query(path: string) {
+      const res = await app.request('/v1/' + path, {}, env);
+      expect(res.status).toBe(200);
+      return await res.json() as {data: {cis: string}[]; meta: {pagination: {total: number}}};
+    }
+    const dose = await query('medicaments?search=1g&sort=-cis&limit=1');
+    expect(dose.data.map(m => m.cis)).toEqual(['60234100']);
+    expect(dose.meta.pagination.total).toBe(1);
+    expect((await query('medicaments?search=1g/100ml')).data.map(m => m.cis)).toEqual(['62000002']);
+    expect((await query('medicaments?search=1g/50ml')).data).toEqual([]);
+    expect((await query('medicaments?search=dolpirane&cis=61000001')).data).toEqual([]);
+    expect((await query('avis-has?asmr=I')).data).toEqual([]);
+    expect((await query('avis-has?asmr=v&smr=modere')).data).toHaveLength(1);
+  });
+
+  it('returns JSON without internal details when D1 is unavailable', async () => {
+    const env = makeWorkerEnv(sqlitePath, storage);
+    env.DB.prepare = () => { throw new Error('D1_INTERNAL_TEST'); };
+    const res = await app.request('/v1/status', {}, env);
+    expect(res.status).toBe(500);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    const body = await res.json();
+    expect(body).toMatchObject({error: {code: 'INTERNAL_ERROR'}});
+    expect(JSON.stringify(body)).not.toContain('D1_INTERNAL_TEST');
   });
 
   it('uses search_tokens PK index for prefix search and substance filter, and purges old revisions safely via GC', async () => {

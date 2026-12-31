@@ -6,7 +6,7 @@
  * - On ne confond jamais une concentration (ex. "1 g / 100 ml", "5 %") avec une quantité ("1 g").
  */
 
-export type UnitDimension = 'mass' | 'volume' | 'ui';
+export type UnitDimension = 'mass' | 'volume' | 'ui' | 'percent';
 
 export interface ParsedDosage {
   readonly value: number;
@@ -46,7 +46,8 @@ function parseFrenchNumber(raw: string): number | null {
 }
 
 function classifyUnit(unitRaw: string): { dimension: UnitDimension; factor: number; canonical: string } | null {
-  const u = unitRaw.toLowerCase().trim();
+  const u = unitRaw.toLowerCase().trim().replace('μ', 'µ').replace(/^microgrammes?$/, 'µg');
+  if (u === '%') return { dimension: 'percent', factor: 1, canonical: '%' };
   const massFactor = MASS_TO_UG[u];
   if (massFactor !== undefined) {
     return { dimension: 'mass', factor: massFactor, canonical: u === 'mcg' || u === 'ug' ? 'µg' : u };
@@ -61,76 +62,58 @@ function classifyUnit(unitRaw: string): { dimension: UnitDimension; factor: numb
   return null;
 }
 
-/**
- * Détecte une expression de dosage dans une requête ou un libellé BDPM.
- * Retourne `null` si l'expression est ambiguë ou absente.
- */
-export function parseDosageExpression(input: string): ParsedDosage | null {
-  const normalized = input.toLowerCase().replace(/\u00a0/g, ' ').trim();
-  if (!normalized) return null;
+// Le dénominateur fait partie de la mesure. Ne jamais le traiter comme un
+// second dosage indépendant, y compris lorsque le « 1 » est implicite (/mL).
+const MEASURE = /(\d{1,3}(?:\s\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)\s*((?:kg|mg|mcg|ug|[µμ]g|microgrammes?|gr|g|ml|cl|dl|ul|[µμ]l|l|u\.i|ui)\b\.?|%)(?:\s*(?:\/|par\b|pour\b)\s*(?:(\d+(?:[.,]\d+)?)\s*)?(ml|cl|dl|l|mg|g|kg|[µμ]l|h|min|dose|heure|jour)\b)?/gi;
 
-  // Détecte les concentrations : "1 g / 100 ml", "500 mg/5 ml", "2 %", "200 000 ui pour cent"
-  if (/\d\s*%/.test(normalized) || /\bpour\s+cent\b/.test(normalized)) {
-    return null;
-  }
-
-  const pattern = /(\d{1,3}(?:\s\d{3})+|\d+(?:[.,]\d+)?)\s*(kg|mg|mcg|ug|µg|gr|g|ml|cl|dl|ul|µl|l|u\.i\.?|ui)\b(?:\s*(?:\/|par|pour)\s*(\d+(?:[.,]\d+)?\s*(?:ml|cl|dl|l|g|mg|100\s*g|100\s*ml)))?/i;
-  const match = pattern.exec(normalized);
-  if (!match) return null;
-
-  const value = parseFrenchNumber(match[1] ?? '');
-  const unitInfo = classifyUnit(match[2] ?? '');
-  if (value === null || unitInfo === null) return null;
-
-  const perClause = match[3] ? match[3].replace(/\s+/g, ' ').trim() : null;
-  const isConcentration = perClause !== null;
-
-  return {
-    value,
-    unit: unitInfo.canonical,
-    dimension: unitInfo.dimension,
-    baseValue: Math.round(value * unitInfo.factor * 1000) / 1000,
-    isConcentration,
-    perClause,
-  };
+export function extractDosages(input: string): { text: string; dosages: ParsedDosage[] } {
+  const dosages: ParsedDosage[] = [];
+  const text = input.replace(MEASURE, (raw, amount: string, unit: string, perAmount?: string, perUnit?: string) => {
+    const value = parseFrenchNumber(amount);
+    const info = classifyUnit(unit.replace(/\.$/, ''));
+    if (!value || !info) return raw;
+    const perClause = perUnit
+      ? (perAmount ?? '1').replace(',', '.') + ' ' + perUnit.toLowerCase().replace('μ', 'µ')
+      : null;
+    dosages.push({
+      value, unit: info.canonical, dimension: info.dimension,
+      baseValue: value * info.factor,
+      isConcentration: perClause !== null || info.dimension === 'percent',
+      perClause,
+    });
+    return ' ';
+  });
+  return { text, dosages };
 }
 
-/**
- * Génère les variantes d'écriture compatibles pour une quantité discrète exacte
- * (ex. "1 g" -> ["1 g", "1000 mg", "1 000 mg"]).
- * Ne génère jamais d'équivalence pour une concentration.
- */
-export function equivalentQuantityTokens(dosage: ParsedDosage): string[] {
-  if (dosage.isConcentration) return [];
-  const results = new Set<string>();
+export function parseDosageExpression(input: string): ParsedDosage | null {
+  return extractDosages(input).dosages[0] ?? null;
+}
 
-  if (dosage.dimension === 'mass') {
-    const mg = dosage.baseValue / 1_000;
-    const g = dosage.baseValue / 1_000_000;
-    if (Number.isInteger(mg) && mg >= 1 && mg < 100_000) {
-      results.add(`${mg} mg`);
-      results.add(`${mg}mg`);
-    }
-    if (Number.isInteger(g) && g >= 1) {
-      results.add(`${g} g`);
-      results.add(`${g}g`);
-    }
-    if (g > 0 && g < 10 && !Number.isInteger(g)) {
-      const fr = String(g).replace('.', ',');
-      results.add(`${fr} g`);
-    }
-  } else if (dosage.dimension === 'volume') {
-    const ml = dosage.baseValue / 1_000;
-    const l = dosage.baseValue / 1_000_000;
-    if (Number.isInteger(ml) && ml >= 1) {
-      results.add(`${ml} ml`);
-      results.add(`${ml}ml`);
-    }
-    if (Number.isInteger(l) && l >= 1) {
-      results.add(`${l} l`);
+/** Préfiltre SQL uniquement. La vérification finale porte sur le libellé original. */
+export function equivalentQuantityTokens(dosage: ParsedDosage): string[] {
+  const results = new Set<string>();
+  function add(value: number, unit: string) {
+    const number = String(Number(value.toPrecision(14)));
+    const grouped = number.replace(/^(\d+)(\d{3})$/, '$1 $2');
+    for (const n of [number, grouped]) {
+      results.add(n + ' ' + unit);
+      results.add(n + unit);
     }
   }
-
+  if (dosage.dimension === 'mass') {
+    add(dosage.baseValue / 1000, 'mg');
+    add(dosage.baseValue / 1e6, 'g');
+    add(dosage.baseValue / 1e9, 'kg');
+    for (const unit of ['microgramme', 'µg', 'ug', 'mcg']) add(dosage.baseValue, unit);
+  } else if (dosage.dimension === 'volume') {
+    for (const [unit, factor] of Object.entries(VOLUME_TO_UL)) add(dosage.baseValue / factor, unit);
+  } else if (dosage.dimension === 'ui') {
+    add(dosage.value, 'ui');
+    add(dosage.value, 'u.i');
+  } else {
+    add(dosage.value, '%');
+  }
   return Array.from(results);
 }
 
@@ -141,10 +124,8 @@ export function equivalentQuantityTokens(dosage: ParsedDosage): string[] {
 export function areDosagesCompatible(a: ParsedDosage, b: ParsedDosage): boolean {
   if (a.dimension !== b.dimension) return false;
   if (a.isConcentration !== b.isConcentration) return false;
-  if (a.isConcentration && b.isConcentration) {
-    return (a.perClause ?? '') === (b.perClause ?? '') && Math.abs(a.baseValue - b.baseValue) < 0.001;
-  }
-  return Math.abs(a.baseValue - b.baseValue) < 0.001;
+  return a.perClause === b.perClause &&
+    Math.abs(a.baseValue - b.baseValue) <= Number.EPSILON * Math.max(a.baseValue, b.baseValue);
 }
 
 /**

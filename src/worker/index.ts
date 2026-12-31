@@ -83,6 +83,7 @@ app.use(
     origin: '*',
     allowMethods: ['GET', 'HEAD', 'OPTIONS'],
     allowHeaders: ['Content-Type', 'Accept'],
+    exposeHeaders: ['ETag', 'Content-Disposition', 'X-OpenBDPM-Version', 'X-OpenBDPM-Source', 'Retry-After'],
     credentials: false,
     maxAge: 86400,
   })
@@ -149,6 +150,7 @@ function buildVersionedCacheKey(reqUrl: string, rev: number): Request {
   const u = new URL(reqUrl);
   const sorted = new URLSearchParams(Array.from(u.searchParams.entries()).sort(([a], [b]) => a.localeCompare(b)));
   sorted.set('_rev', String(rev));
+  sorted.set('_search', '3');
   u.search = sorted.toString();
   return new Request(u.toString(), { method: 'GET' });
 }
@@ -376,7 +378,9 @@ app.get('/v1/substances', async (c) => {
   }
   const whereSql = where.join(' AND ');
   const countRow = await c.env.DB
-    .prepare(`SELECT COUNT(DISTINCT code_substance) AS total FROM medicament_substances WHERE ${whereSql}`)
+    .prepare(`SELECT COUNT(*) AS total FROM (
+      SELECT 1 FROM medicament_substances WHERE ${whereSql} GROUP BY code_substance, denomination, nature
+    )`)
     .bind(...params)
     .first<{ total: number }>();
 
@@ -386,7 +390,7 @@ app.get('/v1/substances', async (c) => {
       `SELECT code_substance, denomination, nature, COUNT(DISTINCT cis) AS nb_specialites
        FROM medicament_substances WHERE ${whereSql}
        GROUP BY code_substance, denomination, nature
-       ORDER BY denomination ASC, code_substance ASC
+       ORDER BY denomination ASC, code_substance ASC, nature ASC
        LIMIT ? OFFSET ?`
     )
     .bind(...params, parsed.data.limit, offset)
@@ -421,7 +425,9 @@ app.get('/v1/generiques', async (c) => {
   }
   const whereSql = where.join(' AND ');
   const countRow = await c.env.DB
-    .prepare(`SELECT COUNT(DISTINCT groupe_id) AS total FROM generiques WHERE ${whereSql}`)
+    .prepare(`SELECT COUNT(*) AS total FROM (
+      SELECT 1 FROM generiques WHERE ${whereSql} GROUP BY groupe_id, groupe_libelle
+    )`)
     .bind(...params)
     .first<{ total: number }>();
 
@@ -431,7 +437,7 @@ app.get('/v1/generiques', async (c) => {
       `SELECT groupe_id, groupe_libelle, COUNT(*) AS nb_specialites
        FROM generiques WHERE ${whereSql}
        GROUP BY groupe_id, groupe_libelle
-       ORDER BY CAST(groupe_id AS INTEGER) ASC
+       ORDER BY CAST(groupe_id AS INTEGER) ASC, groupe_id ASC, groupe_libelle ASC
        LIMIT ? OFFSET ?`
     )
     .bind(...params, parsed.data.limit, offset)
@@ -464,7 +470,7 @@ app.get('/v1/generiques/:groupeId', async (c) => {
        LEFT JOIN medicament_fiches m
          ON m.cis = g.cis AND m.valid_from_rev <= ? AND (m.valid_to_rev IS NULL OR m.valid_to_rev > ?)
        WHERE g.groupe_id = ? AND g.valid_from_rev <= ? AND (g.valid_to_rev IS NULL OR g.valid_to_rev > ?)
-       ORDER BY CAST(g.ordre_tri AS INTEGER) ASC, g.cis ASC`
+       ORDER BY CAST(g.ordre_tri AS INTEGER) ASC, g.cis ASC, g.type_generique ASC, g.ordre_tri ASC`
     )
     .bind(active.rev, active.rev, idCheck.data, active.rev, active.rev)
     .all<Record<string, unknown>>();
@@ -504,8 +510,16 @@ app.get('/v1/avis-has', async (c) => {
   const params: Array<string | number> = [active.rev, active.rev];
   if (parsed.data.cis) { where.push('cis = ?'); params.push(parsed.data.cis); }
   if (parsed.data.dossier) { where.push('code_dossier_has = ?'); params.push(parsed.data.dossier); }
-  if (parsed.data.smr) { where.push('smr_json LIKE ?'); params.push(`%${parsed.data.smr}%`); }
-  if (parsed.data.asmr) { where.push('asmr_json LIKE ?'); params.push(`%${parsed.data.asmr}%`); }
+  // Comparer la valeur du niveau, jamais les autres champs ni le texte de l’avis.
+  for (const key of ['smr', 'asmr'] as const) {
+    const level = parsed.data[key];
+    if (!level) continue;
+    where.push(`EXISTS (
+      SELECT 1 FROM json_each(${key}_json) entry
+      WHERE lower(replace(replace(json_extract(entry.value, '$.valeur'), 'é', 'e'), 'É', 'e')) = ?
+    )`);
+    params.push(level.toLowerCase().replaceAll('é', 'e'));
+  }
 
   const whereSql = where.join(' AND ');
   const countRow = await c.env.DB
@@ -557,7 +571,7 @@ app.get('/v1/disponibilites', async (c) => {
       `SELECT cis, cip13, portee, code_statut, libelle_statut, date_debut,
               date_maj, date_remise_dispo, url_ansm, orphan_cis
        FROM disponibilites WHERE ${whereSql}
-       ORDER BY date_maj DESC, cis ASC
+       ORDER BY date_maj DESC, cis ASC, row_key ASC
        LIMIT ? OFFSET ?`
     )
     .bind(...params, parsed.data.limit, offset)
@@ -591,7 +605,7 @@ app.get('/v1/ruptures', async (c) => {
               date_maj, date_remise_dispo, url_ansm, orphan_cis
        FROM disponibilites
        WHERE code_statut = '1' AND valid_from_rev <= ? AND (valid_to_rev IS NULL OR valid_to_rev > ?)
-       ORDER BY date_maj DESC, cis ASC
+       ORDER BY date_maj DESC, cis ASC, row_key ASC
        LIMIT ? OFFSET ?`
     )
     .bind(active.rev, active.rev, pag.data.limit, offset)
@@ -618,8 +632,8 @@ app.get('/v1/informations-importantes', async (c) => {
   if (parsed.data.cis) { where.push('cis = ?'); params.push(parsed.data.cis); }
   if (parsed.data.actives === true) {
     const todayIso = new Date().toISOString().slice(0, 10);
-    where.push('(date_fin IS NULL OR date_fin >= ?)');
-    params.push(todayIso);
+    where.push('(date_debut IS NULL OR date_debut <= ?) AND (date_fin IS NULL OR date_fin >= ?)');
+    params.push(todayIso, todayIso);
   }
 
   const whereSql = where.join(' AND ');
@@ -633,7 +647,7 @@ app.get('/v1/informations-importantes', async (c) => {
     .prepare(
       `SELECT cis, date_debut, date_fin, texte_brut, liens_json, orphan_cis
        FROM infos_importantes WHERE ${whereSql}
-       ORDER BY date_debut DESC, cis ASC
+       ORDER BY date_debut DESC, cis ASC, row_key ASC
        LIMIT ? OFFSET ?`
     )
     .bind(...params, parsed.data.limit, offset)
@@ -709,7 +723,7 @@ app.get('/v1/changements', async (c) => {
       params.push(Number(parsed.data.since));
     } else {
       where.push('date_detection >= ?');
-      params.push(parsed.data.since);
+      params.push(new Date(parsed.data.since).toISOString());
     }
   }
   const whereSql = where.join(' AND ');
@@ -783,6 +797,14 @@ app.get('/v1/export', async (c) => {
 // 404 propre sur toute route /v1/* inconnue
 app.all('/v1/*', (c) => {
   const e = errorResponse(null, 404, 'NOT_FOUND', 'Route API introuvable.');
+  return c.json(e.body, e.status);
+});
+
+// Même contrat JSON en cas d’erreur inattendue, sans divulguer SQL ou paramètres.
+app.onError((error, c) => {
+  console.error(JSON.stringify({ category: 'worker_error', type: error.name, route: c.req.routePath }));
+  c.header('Cache-Control', 'no-store');
+  const e = errorResponse(null, 500, 'INTERNAL_ERROR', 'Erreur interne. Réessayez plus tard.');
   return c.json(e.body, e.status);
 });
 

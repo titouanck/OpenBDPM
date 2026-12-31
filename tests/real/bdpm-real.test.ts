@@ -89,6 +89,75 @@ describe('Real BDPM dataset verification (11 files)', () => {
     expect(dispo.data[0]?.portee).toBe('cis');
   });
 
+  async function list(path: string) {
+    const res = await app.request('/v1/' + path, {}, env);
+    expect(res.status, path).toBe(200);
+    return await res.json() as {
+      data: Array<{
+        cis: string; denomination: string; presentations: {cis: string}[];
+        avisHas: {cis: string}[]; asmr: {valeur: string}[];
+      }>;
+      meta: {pagination: {total: number; totalPages: number}};
+    };
+  }
+
+  it('returns the same exact results for spaced, compact and equivalent doses', async () => {
+    const expected = await list('medicaments?search=doliprane+1+g&limit=100');
+    expect(expected.data.length).toBeGreaterThan(0);
+    expect(expected.meta.pagination.total).toBe(expected.data.length);
+    for (const dose of ['1g', '1000mg', '1+000+mg']) {
+      const result = await list('medicaments?search=doliprane+' + dose + '&limit=100');
+      expect(result.data).toEqual(expected.data);
+    }
+    const second = await list('medicaments?search=doliprane+1g&limit=1&page=2');
+    expect(second.data).toEqual(expected.data.slice(1, 2));
+    expect(second.meta.pagination.total).toBe(expected.data.length);
+    expect((await list('medicaments?search=abilify+1mg/ml')).data.length).toBeGreaterThan(0);
+    expect((await list('medicaments?search=abilify+1mg')).data.some(m => /mg\/ml/i.test(m.denomination))).toBe(false);
+    expect((await list('medicaments?search=abstral+100µg')).data.some(m => m.denomination.includes('100 microgrammes'))).toBe(true);
+  });
+
+  it('matches whole numbers without accidentally expanding a strength', async () => {
+    const rows = (await list('medicaments?search=doliprane+100')).data;
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every(row => row.denomination.includes('100 mg'))).toBe(true);
+    expect((await list('medicaments?search=doliprane+50')).data.some(row => row.denomination.includes('500 mg'))).toBe(false);
+  });
+
+  it('keeps identifiers and numeric terms when correcting spelling', async () => {
+    expect((await list('medicaments?search=doliparne&cis=99999999')).data).toEqual([]);
+    expect((await list('medicaments?search=doliparne&cis=60234100')).data.map(m => m.cis)).toEqual(['60234100']);
+    expect((await list('medicaments?search=doliparne+99999999')).data).toEqual([]);
+  });
+
+  it('filters HAS levels by exact value and counts the rows returned by substance pages', async () => {
+    const asmr = await list('avis-has?asmr=I&limit=100');
+    expect(asmr.data.length).toBeGreaterThan(0);
+    expect(asmr.data.every(row => row.asmr.some(a => a.valeur === 'I'))).toBe(true);
+    const subs = await list('substances?limit=100');
+    const { total, totalPages } = subs.meta.pagination;
+    const last = await list('substances?limit=100&page=' + totalPages);
+    expect(last.data).toHaveLength(total - (totalPages - 1) * 100);
+    expect((await list('substances?limit=100&page=' + (totalPages + 1))).data).toEqual([]);
+  });
+
+  it('loads all relations for 100 medicines with a bounded query count', async () => {
+    const original = env.DB.prepare.bind(env.DB);
+    let count = 0;
+    env.DB.prepare = (sql) => { count++; return original(sql); };
+    try {
+      const page = await list('medicaments?limit=100&fields=cis&include=avisHas,presentations,generiques,disponibilites,informationsImportantes');
+      expect(page.data).toHaveLength(100);
+      expect(count).toBeLessThanOrEqual(8);
+      for (const row of page.data) {
+        expect(Object.keys(row).sort()).toEqual(['avisHas', 'cis', 'disponibilites', 'generiques', 'informationsImportantes', 'presentations']);
+        expect([...row.presentations, ...row.avisHas].every(item => item.cis === row.cis)).toBe(true);
+      }
+    } finally {
+      env.DB.prepare = original;
+    }
+  });
+
   it('serves all 3 verified exports (json, csv zip, sqlite)', async () => {
     for (const fmt of ['json', 'csv', 'sqlite'] as const) {
       const res = await app.request(`/v1/export?format=${fmt}`, {}, env);

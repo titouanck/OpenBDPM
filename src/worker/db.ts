@@ -2,11 +2,10 @@ import { API_VERSION, ATTRIBUTION_INFO, DEGRADED_AFTER_MS, SYNC_INTERVAL_MINUTES
 import {
   areDosagesCompatible,
   equivalentQuantityTokens,
-  isConcentrationMismatch,
-  parseDosageExpression,
+  extractDosages,
 } from '../shared/dosage.js';
 import { damerauLevenshtein, normalizeText, tokenize } from '../shared/normalize.js';
-import type { ApiMeta, ExportArtifact, MedicamentDetail, MedicamentSummary } from '../shared/types.js';
+import type { ApiMeta, ExportArtifact, MedicamentDetail } from '../shared/types.js';
 
 export interface ActiveContext {
   readonly activeRev: number | null;
@@ -40,7 +39,19 @@ function pushTokenLookupClause(
   rev: number,
   substanceOnly: boolean
 ): void {
-  if (token.length >= 3 && !/^\d+$/.test(token)) {
+  if (/^\d+$/.test(token)) {
+    // Sans unité, conserver le nombre entier. Ne pas faire correspondre
+    // « 100 » à « 1000 » ni « 5 » à la partie décimale de « 0,5 ».
+    const column = substanceOnly ? 's.denomination' : 'm.denomination';
+    const numeric = `((' ' || ${column} || '  ') GLOB ? OR (' ' || ${column} || '  ') GLOB ?)`;
+    params.push(`*[^0-9.,]${token}[^0-9.,]*`, `*[^0-9.,]${token}[.,][^0-9]*`);
+    if (substanceOnly) {
+      where.push(`EXISTS (SELECT 1 FROM medicament_substances s WHERE s.cis = m.cis AND ${numeric} AND s.valid_from_rev <= ? AND (s.valid_to_rev IS NULL OR s.valid_to_rev > ?))`);
+      params.push(rev, rev);
+    } else {
+      where.push(numeric);
+    }
+  } else if (token.length >= 3) {
     const upper = prefixUpperBound(token);
     const kindSql = substanceOnly ? ' AND kind IN (2, 3)' : '';
     where.push(
@@ -61,60 +72,40 @@ function pushTokenLookupClause(
 }
 
 export async function loadActiveContext(db: D1Database): Promise<ActiveContext> {
-  const ptrRow = await db
-    .prepare('SELECT active_rev, previous_rev FROM active_pointer WHERE id = 1')
-    .first<{ active_rev: number | null; previous_rev: number | null }>();
-
-  const stateRow = await db
-    .prepare(
-      `SELECT last_attempt_at, last_attempt_status, last_attempt_error,
-              last_success_at, last_published_at
-       FROM sync_state WHERE id = 1`
-    )
-    .first<{
-      last_attempt_at: string | null;
-      last_attempt_status: string | null;
-      last_attempt_error: string | null;
-      last_success_at: string | null;
-      last_published_at: string | null;
-    }>();
-
-  const activeRev = ptrRow?.active_rev ?? null;
-  const previousRev = ptrRow?.previous_rev ?? null;
+  // Un seul instantané pour le pointeur, les dates et les exports.
+  const stateRow = await db.prepare(`
+    SELECT p.active_rev, p.previous_rev, s.last_attempt_at, s.last_attempt_status,
+           s.last_attempt_error, s.last_success_at, s.last_published_at,
+           r.manifest_json, r.source_dates_json, r.counts_json, r.exports_json
+    FROM active_pointer p JOIN sync_state s ON s.id = p.id
+    LEFT JOIN releases r ON r.rev = p.active_rev
+    WHERE p.id = 1
+  `).first<{
+    active_rev: number | null;
+    previous_rev: number | null;
+    last_attempt_at: string | null;
+    last_attempt_status: string | null;
+    last_attempt_error: string | null;
+    last_success_at: string | null;
+    last_published_at: string | null;
+    manifest_json: string | null;
+    source_dates_json: string | null;
+    counts_json: string | null;
+    exports_json: string | null;
+  }>();
+  const activeRev = stateRow?.active_rev ?? null;
+  const previousRev = stateRow?.previous_rev ?? null;
 
   let officialDates: Record<string, string | null> = {};
   let counts: Record<string, number> | null = null;
   let exportsList: ExportArtifact[] = [];
   let manifestJson: string | null = null;
 
-  if (activeRev !== null) {
-    const rel = await db
-      .prepare('SELECT manifest_json, source_dates_json, counts_json, exports_json FROM releases WHERE rev = ?')
-      .bind(activeRev)
-      .first<{
-        manifest_json: string;
-        source_dates_json: string;
-        counts_json: string;
-        exports_json: string | null;
-      }>();
-    if (rel) {
-      manifestJson = rel.manifest_json;
-      try {
-        officialDates = JSON.parse(rel.source_dates_json) as Record<string, string | null>;
-      } catch {
-        officialDates = {};
-      }
-      try {
-        counts = JSON.parse(rel.counts_json) as Record<string, number>;
-      } catch {
-        counts = null;
-      }
-      try {
-        exportsList = rel.exports_json ? (JSON.parse(rel.exports_json) as ExportArtifact[]) : [];
-      } catch {
-        exportsList = [];
-      }
-    }
+  if (stateRow?.manifest_json) {
+    manifestJson = stateRow.manifest_json;
+    officialDates = JSON.parse(stateRow.source_dates_json ?? '{}');
+    counts = JSON.parse(stateRow.counts_json ?? 'null');
+    exportsList = JSON.parse(stateRow.exports_json ?? '[]');
   }
 
   return {
@@ -247,14 +238,18 @@ async function resolveFuzzyTerms(
   tokens: string[]
 ): Promise<string[]> {
   const expanded = new Set<string>();
+  let changed = false;
   for (const tok of tokens) {
-    if (tok.length < 4 || /^\d+$/.test(tok)) continue;
+    if (tok.length < 4 || /^\d+$/.test(tok)) {
+      expanded.add(tok);
+      continue;
+    }
     const prefix2 = tok.slice(0, 2);
     const { results } = await db
       .prepare(
         `SELECT term FROM search_terms
          WHERE prefix2 = ? AND ${ACTIVE_PREDICATE}
-         LIMIT 300`
+         ORDER BY term ASC LIMIT 300`
       )
       .bind(prefix2, rev, rev)
       .all<{ term: string }>();
@@ -263,6 +258,10 @@ async function resolveFuzzyTerms(
     let bestTerm: string | null = null;
     let bestDist = maxDist + 1;
     for (const row of results) {
+      if (row.term.startsWith(tok)) {
+        bestTerm = null;
+        break;
+      }
       if (Math.abs(row.term.length - tok.length) > maxDist) continue;
       const dist = damerauLevenshtein(tok, row.term);
       if (dist > 0 && dist < bestDist) {
@@ -270,9 +269,10 @@ async function resolveFuzzyTerms(
         bestTerm = row.term;
       }
     }
-    if (bestTerm) expanded.add(bestTerm);
+    if (bestTerm) changed = true;
+    expanded.add(bestTerm ?? tok);
   }
-  return Array.from(expanded);
+  return changed ? Array.from(expanded) : [];
 }
 
 export async function searchMedicaments(
@@ -286,20 +286,20 @@ export async function searchMedicaments(
   // 1. Liste explicite de CIS (?cis=60234100,61266250)
   if (filters.cis) {
     const cisList = Array.from(new Set(filters.cis.split(',').map((c) => c.trim()).filter(Boolean)));
-    const placeholders = cisList.map(() => '?').join(',');
-    where.push(`m.cis IN (${placeholders})`);
-    params.push(...cisList);
+    where.push('m.cis IN (SELECT value FROM json_each(?))');
+    params.push(JSON.stringify(cisList));
   }
 
   // 2. Recherche par identifiant exact (jamais corrigé) ou texte
   const rawSearch = filters.search?.trim() ?? '';
-  let exactIdentifierCis: string | null = null;
-  let queryDosage = rawSearch ? parseDosageExpression(rawSearch) : null;
+  const { text, dosages } = extractDosages(rawSearch);
+  const tokens = [...new Set(tokenize(text))];
+  const identifier = /^\d{4,15}$/.test(rawSearch);
   let searchNorm = '';
   let rankExpr = 'm.denomination_norm ASC, m.cis ASC';
 
   if (rawSearch) {
-    if (/^\d{4,15}$/.test(rawSearch)) {
+    if (identifier) {
       // Identifiant exact uniquement : CIS, CIP7 ou CIP13 (aucune correction floue !)
       if (rawSearch.length === 13) {
         where.push(
@@ -314,39 +314,13 @@ export async function searchMedicaments(
       } else {
         where.push(`m.cis = ?`);
         params.push(rawSearch);
-        exactIdentifierCis = rawSearch;
       }
     } else {
       searchNorm = normalizeText(rawSearch);
-      const tokens = tokenize(rawSearch);
-      const dosageVariants = queryDosage ? equivalentQuantityTokens(queryDosage).map(normalizeText) : [];
-      // Si la requête contient une expression de dosage pure, on filtre les variantes compatibles.
-      const nonDosageTokens = queryDosage
-        ? tokens.filter((t) => !/^\d+$/.test(t) && !['g', 'mg', 'ug', 'mcg', 'gr', 'kg', 'ml', 'cl', 'dl', 'l', 'ui'].includes(t))
-        : tokens;
-
-      const mainParts: string[] = [];
-      const mainParams: Array<string | number> = [];
-
-      if (nonDosageTokens.length > 0) {
-        const tokenWhere: string[] = [];
-        const tokenParams: Array<string | number> = [];
-        for (const w of nonDosageTokens) {
-          pushTokenLookupClause(tokenWhere, tokenParams, w, rev, false);
-        }
-        mainParts.push(`(${tokenWhere.join(' AND ')})`);
-        mainParams.push(...tokenParams);
-      }
-      if (queryDosage && dosageVariants.length > 0) {
-        const dParts = dosageVariants.map(() => `m.denomination_norm LIKE ?`);
-        mainParts.push(`(${dParts.join(' OR ')})`);
-        for (const dv of dosageVariants) mainParams.push(`%${dv}%`);
-      }
-
-      if (mainParts.length > 0) {
-        const strictClause = `(${mainParts.join(' AND ')})`;
-        where.push(strictClause);
-        params.push(...mainParams);
+      if (dosages[0]) {
+        const variants = [...new Set(equivalentQuantityTokens(dosages[0]).map(normalizeText))];
+        where.push('(' + variants.map(() => 'm.denomination_norm LIKE ?').join(' OR ') + ')');
+        params.push(...variants.map(v => `%${v}%`));
       }
 
       // Ordre de pertinence : nom exact -> préfixe -> contenu
@@ -419,129 +393,91 @@ export async function searchMedicaments(
     params.push(filters.mitm ? 1 : 0);
   }
 
-  const runSearchQuery = async (whereSql: string, queryParams: Array<string | number>) => {
-    const countRow = await db
-      .prepare(`SELECT COUNT(*) AS total FROM medicament_fiches m WHERE ${whereSql}`)
-      .bind(...queryParams)
-      .first<{ total: number }>();
-    const total = countRow?.total ?? 0;
-
+  // Les filtres communs (dont la liste CIS) restent identiques après correction.
+  const runSearchQuery = async (words: string[]) => {
+    const clauses = [...where];
+    const queryParams = [...params];
+    for (const word of words) pushTokenLookupClause(clauses, queryParams, word, rev, false);
+    const whereSql = clauses.join(' AND ');
     let orderSql = 'm.denomination_norm ASC, m.cis ASC';
     const orderParams: Array<string | number> = [];
     if (filters.sort === 'denomination') orderSql = 'm.denomination_norm ASC, m.cis ASC';
     else if (filters.sort === '-denomination') orderSql = 'm.denomination_norm DESC, m.cis ASC';
     else if (filters.sort === 'cis') orderSql = 'm.cis ASC';
     else if (filters.sort === '-cis') orderSql = 'm.cis DESC';
-    else if (rawSearch && !/^\d{4,15}$/.test(rawSearch) && searchNorm) {
+    else if (!identifier && searchNorm) {
       orderSql = rankExpr;
       orderParams.push(searchNorm, `${searchNorm}%`, searchNorm, rev, rev);
     }
 
     const offset = (filters.page - 1) * filters.limit;
-    const { results } = await db
-      .prepare(
-        `SELECT m.cis, m.summary_json, m.denomination
-         FROM medicament_fiches m
-         WHERE ${whereSql}
-         ORDER BY ${orderSql}
-         LIMIT ? OFFSET ?`
-      )
-      .bind(...queryParams, ...orderParams, filters.limit, offset)
-      .all<{ cis: string; summary_json: string; denomination: string }>();
+    type SummaryRow = { cis: string; summary_json: string };
+    if (dosages.length) {
+      // Vérifier les unités et références AVANT de compter et paginer.
+      // Seuls le CIS et le libellé transitent pour les candidats hors page.
+      const candidates = await db.prepare(
+        `SELECT m.cis, m.denomination FROM medicament_fiches m
+         WHERE ${whereSql} ORDER BY ${orderSql}`
+      ).bind(...queryParams, ...orderParams).all<{ cis: string; denomination: string }>();
+      const matches = candidates.results.filter(row => {
+        const parsed = extractDosages(row.denomination).dosages;
+        return dosages.every((dose, i) => parsed[i] && areDosagesCompatible(dose, parsed[i]));
+      });
+      const ids = matches.slice(offset, offset + filters.limit).map(row => row.cis);
+      if (!ids.length) return { total: matches.length, results: [] };
+      const page = await db.prepare(
+        `SELECT m.cis, m.summary_json FROM json_each(?) j
+         JOIN medicament_fiches m ON m.cis = j.value
+         WHERE ${ACTIVE_PREDICATE} ORDER BY j.key`
+      ).bind(JSON.stringify(ids), rev, rev).all<SummaryRow>();
+      return { total: matches.length, results: page.results };
+    }
 
+    const countRow = await db.prepare(
+      `SELECT COUNT(*) AS total FROM medicament_fiches m WHERE ${whereSql}`
+    ).bind(...queryParams).first<{ total: number }>();
+    const total = countRow?.total ?? 0;
+    if (offset >= total) return { total, results: [] };
+    const { results } = await db.prepare(
+      `SELECT m.cis, m.summary_json FROM medicament_fiches m
+       WHERE ${whereSql} ORDER BY ${orderSql} LIMIT ? OFFSET ?`
+    ).bind(...queryParams, ...orderParams, filters.limit, offset).all<SummaryRow>();
     return { total, results };
   };
 
-  let { total, results } = await runSearchQuery(where.join(' AND '), params);
-
-  // Tolérance aux fautes légères uniquement si aucun résultat strict et recherche textuelle non numérique.
-  if (total === 0 && rawSearch && !/^\d{4,15}$/.test(rawSearch) && !exactIdentifierCis && !queryDosage) {
-    const tokens = tokenize(rawSearch);
-    const fuzzyTokens = await resolveFuzzyTerms(db, rev, tokens);
-    if (fuzzyTokens.length > 0) {
-      const fuzzyFilters: MedicamentSearchFilters = {
-        ...filters,
-        search: fuzzyTokens.join(' '),
-      };
-      // Rebuild with fuzzy tokens (1 seul niveau, pas de boucle infinie)
-      const fuzzyWhere: string[] = [`m.valid_from_rev <= ?`, `(m.valid_to_rev IS NULL OR m.valid_to_rev > ?)`];
-      const fuzzyParams: Array<string | number> = [rev, rev];
-      for (const ft of fuzzyTokens) {
-        pushTokenLookupClause(fuzzyWhere, fuzzyParams, ft, rev, false);
-      }
-      if (filters.substance) {
-        for (const st of tokenize(filters.substance)) {
-          pushTokenLookupClause(fuzzyWhere, fuzzyParams, st, rev, true);
-        }
-      }
-      if (filters.voie) {
-        fuzzyWhere.push(
-          `EXISTS (SELECT 1 FROM medicament_voies v WHERE v.cis = m.cis AND v.voie_norm = ? AND v.valid_from_rev <= ? AND (v.valid_to_rev IS NULL OR v.valid_to_rev > ?))`
-        );
-        fuzzyParams.push(normalizeText(filters.voie), rev, rev);
-      }
-      if (filters.forme) {
-        fuzzyWhere.push(`m.forme_norm LIKE ?`);
-        fuzzyParams.push(`%${normalizeText(filters.forme)}%`);
-      }
-      if (filters.remboursement !== undefined || filters.commercialisation !== undefined) {
-        const pc = [`p.cis = m.cis`, `p.valid_from_rev <= ?`, `(p.valid_to_rev IS NULL OR p.valid_to_rev > ?)`];
-        fuzzyParams.push(rev, rev);
-        if (filters.remboursement !== undefined) { pc.push(`p.remboursee = ?`); fuzzyParams.push(filters.remboursement ? 1 : 0); }
-        if (filters.commercialisation !== undefined) { pc.push(`p.commercialisee = ?`); fuzzyParams.push(filters.commercialisation ? 1 : 0); }
-        fuzzyWhere.push(`EXISTS (SELECT 1 FROM presentations p WHERE ${pc.join(' AND ')})`);
-      }
-      if (filters.generique !== undefined) { fuzzyWhere.push(`m.has_generique = ?`); fuzzyParams.push(filters.generique ? 1 : 0); }
-      if (filters.rupture !== undefined) { fuzzyWhere.push(`m.has_rupture = ?`); fuzzyParams.push(filters.rupture ? 1 : 0); }
-      if (filters.mitm !== undefined) { fuzzyWhere.push(`m.is_mitm = ?`); fuzzyParams.push(filters.mitm ? 1 : 0); }
-
-      void fuzzyFilters;
-      const fuzzyRes = await runSearchQuery(fuzzyWhere.join(' AND '), fuzzyParams);
-      total = fuzzyRes.total;
-      results = fuzzyRes.results;
-    }
+  let page = await runSearchQuery(identifier ? [] : tokens);
+  if (!page.total && !identifier && !dosages.length && tokens.length) {
+    const corrected = await resolveFuzzyTerms(db, rev, tokens);
+    if (corrected.length) page = await runSearchQuery(corrected);
   }
-
-  // Filtrage strict de sécurité contre confusion concentration vs quantité
-  if (queryDosage && !queryDosage.isConcentration && results.length > 0) {
-    results = results.filter((row) => {
-      if (isConcentrationMismatch(queryDosage, row.denomination)) return false;
-      const candidateDosage = parseDosageExpression(row.denomination);
-      if (!candidateDosage) return true;
-      return areDosagesCompatible(queryDosage, candidateDosage);
-    });
-  }
+  const { total, results } = page;
 
   const includes = new Set((filters.include ?? '').split(',').map((s) => s.trim()).filter(Boolean));
-  const items: Record<string, unknown>[] = [];
-
-  for (const row of results) {
-    const summary = JSON.parse(row.summary_json) as MedicamentSummary;
-    const projected = projectFields(summary as unknown as Record<string, unknown>, filters.fields);
-    if (includes.size > 0) {
-      if (includes.has('presentations')) {
-        projected.presentations = await getPresentationsByCis(db, rev, row.cis);
-      }
-      if (includes.has('avisHas')) {
-        projected.avisHas = await getAvisHasByCis(db, rev, row.cis);
-      }
-      if (includes.has('disponibilites')) {
-        projected.disponibilites = await getDisponibilitesByCis(db, rev, row.cis);
-      }
-      if (includes.has('informationsImportantes')) {
-        projected.informationsImportantes = await getInfosByCis(db, rev, row.cis);
-      }
-      if (includes.has('generiques')) {
-        projected.generiques = await getGeneriquesByCis(db, rev, row.cis);
-      }
+  const items = results.map(row => projectFields(JSON.parse(row.summary_json), filters.fields));
+  if (includes.size && results.length) {
+    const ids = results.map(row => row.cis);
+    const relations = {
+      presentations: selectPresentations,
+      avisHas: selectAvisHas,
+      disponibilites: selectDisponibilites,
+      informationsImportantes: selectInfos,
+      generiques: selectGeneriques,
+    };
+    for (const [name, select] of Object.entries(relations)) {
+      if (!includes.has(name)) continue;
+      const grouped = new Map<string, unknown[]>(ids.map(id => [id, []]));
+      for (const row of await select(db, rev, ids)) grouped.get(row.cis)?.push(row);
+      results.forEach((row, i) => { items[i]![name] = grouped.get(row.cis); });
     }
-    items.push(projected);
   }
-
   return { items, total };
 }
 
 export async function getPresentationsByCis(db: D1Database, rev: number, cis: string) {
+  return selectPresentations(db, rev, [cis]);
+}
+
+async function selectPresentations(db: D1Database, rev: number, ids: string[]) {
   const { results } = await db
     .prepare(
       `SELECT cip13, cip7, cis, libelle, statut_administratif, etat_commercialisation,
@@ -549,10 +485,10 @@ export async function getPresentationsByCis(db: D1Database, rev: number, cis: st
               taux_remboursement_json, prix_ht, prix_public, honoraires,
               indications_remboursement, orphan_cis
        FROM presentations
-       WHERE cis = ? AND ${ACTIVE_PREDICATE}
+       WHERE cis IN (SELECT value FROM json_each(?)) AND ${ACTIVE_PREDICATE}
        ORDER BY cip13 ASC`
     )
-    .bind(cis, rev, rev)
+    .bind(JSON.stringify(ids), rev, rev)
     .all<Record<string, unknown>>();
 
   return results.map(mapPresentationRow);
@@ -579,14 +515,18 @@ export function mapPresentationRow(r: Record<string, unknown>) {
 }
 
 export async function getAvisHasByCis(db: D1Database, rev: number, cis: string) {
+  return selectAvisHas(db, rev, [cis]);
+}
+
+async function selectAvisHas(db: D1Database, rev: number, ids: string[]) {
   const { results } = await db
     .prepare(
       `SELECT cis, code_dossier_has, smr_json, asmr_json, liens_ct_json, last_date_avis, orphan_cis
        FROM avis_has
-       WHERE cis = ? AND ${ACTIVE_PREDICATE}
+       WHERE cis IN (SELECT value FROM json_each(?)) AND ${ACTIVE_PREDICATE}
        ORDER BY last_date_avis DESC, code_dossier_has ASC`
     )
-    .bind(cis, rev, rev)
+    .bind(JSON.stringify(ids), rev, rev)
     .all<Record<string, unknown>>();
 
   return results.map(mapAvisHasRow);
@@ -605,15 +545,19 @@ export function mapAvisHasRow(r: Record<string, unknown>) {
 }
 
 export async function getDisponibilitesByCis(db: D1Database, rev: number, cis: string) {
+  return selectDisponibilites(db, rev, [cis]);
+}
+
+async function selectDisponibilites(db: D1Database, rev: number, ids: string[]) {
   const { results } = await db
     .prepare(
       `SELECT cis, cip13, portee, code_statut, libelle_statut, date_debut,
               date_maj, date_remise_dispo, url_ansm, orphan_cis
        FROM disponibilites
-       WHERE cis = ? AND ${ACTIVE_PREDICATE}
-       ORDER BY date_maj DESC, code_statut ASC`
+       WHERE cis IN (SELECT value FROM json_each(?)) AND ${ACTIVE_PREDICATE}
+       ORDER BY date_maj DESC, code_statut ASC, row_key ASC`
     )
-    .bind(cis, rev, rev)
+    .bind(JSON.stringify(ids), rev, rev)
     .all<Record<string, unknown>>();
 
   return results.map(mapDispoRow);
@@ -635,14 +579,18 @@ export function mapDispoRow(r: Record<string, unknown>) {
 }
 
 export async function getInfosByCis(db: D1Database, rev: number, cis: string) {
+  return selectInfos(db, rev, [cis]);
+}
+
+async function selectInfos(db: D1Database, rev: number, ids: string[]) {
   const { results } = await db
     .prepare(
       `SELECT cis, date_debut, date_fin, texte_brut, liens_json, orphan_cis
        FROM infos_importantes
-       WHERE cis = ? AND ${ACTIVE_PREDICATE}
-       ORDER BY date_debut DESC`
+       WHERE cis IN (SELECT value FROM json_each(?)) AND ${ACTIVE_PREDICATE}
+       ORDER BY date_debut DESC, row_key ASC`
     )
-    .bind(cis, rev, rev)
+    .bind(JSON.stringify(ids), rev, rev)
     .all<Record<string, unknown>>();
 
   return results.map(mapInfoRow);
@@ -660,14 +608,18 @@ export function mapInfoRow(r: Record<string, unknown>) {
 }
 
 export async function getGeneriquesByCis(db: D1Database, rev: number, cis: string) {
+  return selectGeneriques(db, rev, [cis]);
+}
+
+async function selectGeneriques(db: D1Database, rev: number, ids: string[]) {
   const { results } = await db
     .prepare(
       `SELECT groupe_id, groupe_libelle, cis, type_generique, type_libelle, ordre_tri, orphan_cis
        FROM generiques
-       WHERE cis = ? AND ${ACTIVE_PREDICATE}
-       ORDER BY groupe_id ASC, CAST(ordre_tri AS INTEGER) ASC`
+       WHERE cis IN (SELECT value FROM json_each(?)) AND ${ACTIVE_PREDICATE}
+       ORDER BY groupe_id ASC, CAST(ordre_tri AS INTEGER) ASC, type_generique ASC`
     )
-    .bind(cis, rev, rev)
+    .bind(JSON.stringify(ids), rev, rev)
     .all<Record<string, unknown>>();
 
   return results.map((r) => ({

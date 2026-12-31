@@ -1,4 +1,8 @@
-# Architecture D1 et chiffrage sur 31 jours
+# Architecture D1 et chiffrage historique sur 31 jours
+
+> **Mise à jour du 31 décembre 2026** — Les estimations ci-dessous décrivent le projet initial sur GCP. Le job en service est `openbdpm-sync` sur Scaleway en région `fr-par`. Pour suspendre les contrôles horaires, intervenir sur son déclencheur `hourly-sync`. Les scripts GCP ne pilotent pas ce job.
+>
+> La simulation locale de l’import sous-estime les écritures distantes. Utiliser les métriques D1 en production pour dimensionner un nouvel import. Le job vise 85 000 écritures et 4 millions de lectures par jour. Ces seuils internes ne couvrent ni les lectures de l’API publique ni les autres projets du compte. Les chiffres ci-dessous ne constituent pas une garantie de coût.
 
 > Tous les chiffres de volume proviennent de l’audit réel du **28 décembre 2026** sur les 11 fichiers BDPM (**164 277 lignes physiques**).
 > Les tarifs unitaires correspondent aux grilles publiques **Cloudflare Free / R2** et **Google Cloud Tier 1 (`europe-west1`)** consultées en décembre 2026, **sans aucun crédit promotionnel**.

@@ -18,6 +18,10 @@ function standardErrorResponses() {
       },
       content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } },
     },
+    '500': {
+      description: 'Erreur interne. Réessayez dans quelques instants.',
+      content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } },
+    },
     '503': {
       description: 'Aucune révision valide publiée pour le moment.',
       content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } },
@@ -77,7 +81,7 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
           tags: ['Médicaments'],
           summary: 'Rechercher ou lister des médicaments',
           description:
-            'Recherche par nom, substance, CIS, CIP7 ou CIP13 (tolérance aux fautes légères sur texte, jamais sur identifiant). Les filtres `remboursement` et `commercialisation` doivent être satisfaits par la **même présentation**. `1 g` et `1000 mg` ne sont rapprochés que lorsque dimension et référence sont compatibles (jamais concentration vs quantité).',
+            'Recherche par nom, substance, CIS, CIP7 ou CIP13 (tolérance aux fautes légères sur texte, jamais sur identifiant). Maximum 12 termes pour `search` et `substance` réunis. Les filtres `remboursement` et `commercialisation` doivent être satisfaits par la **même présentation**. `1 g` et `1000 mg` ne sont rapprochés que lorsque dimension et référence sont compatibles (jamais concentration vs quantité).',
           parameters: [
             { name: 'search', in: 'query', schema: { type: 'string', maxLength: 120 }, description: 'Texte ou code exact (ex. `doliprane`, `paracetamol 1 g`, `60234100`).', example: 'doliprane' },
             { name: 'cis', in: 'query', schema: { type: 'string' }, description: 'Liste de codes CIS séparés par des virgules (max 50).' },
@@ -203,8 +207,8 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
           parameters: [
             { name: 'cis', in: 'query', schema: { type: 'string' } },
             { name: 'dossier', in: 'query', schema: { type: 'string' }, description: 'Code dossier HAS (ex. `CT-22050`).' },
-            { name: 'smr', in: 'query', schema: { type: 'string' } },
-            { name: 'asmr', in: 'query', schema: { type: 'string' } },
+            { name: 'smr', in: 'query', schema: { type: 'string' }, description: 'Valeur exacte du niveau SMR (ex. Important).' },
+            { name: 'asmr', in: 'query', schema: { type: 'string' }, description: 'Valeur exacte du niveau ASMR (ex. IV).' },
             ...paginationParameters(),
           ],
           responses: { '200': { description: 'Dossiers HAS avec toutes les évaluations multiples.' }, ...standardErrorResponses() },

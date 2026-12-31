@@ -1,132 +1,111 @@
 <!doctype html>
 <html lang="fr">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Playground — OpenBDPM</title>
-  <link rel="stylesheet" href="/assets/styles.css" />
+  <meta name="description" content="Composez une requête OpenBDPM et copiez le code en cURL, JavaScript, TypeScript ou Python.">
+  <link rel="icon" href="/assets/capsule.png">
+  <link rel="preload" href="/assets/geist.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    try {
+      const mode = localStorage.getItem('openbdpm_theme');
+      if (mode === 'light' || mode === 'dark') document.documentElement.dataset.theme = mode;
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script type="module" src="/assets/playground.js"></script>
 </head>
 <body>
+  <a class="skip" href="#contenu">Aller au contenu</a>
   <header class="site-header">
     <div class="container nav-row">
-      <a class="brand" href="/">OpenBDPM <span class="brand-badge">V1</span></a>
-      <nav class="nav-links" aria-label="Navigation principale">
+      <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span>OpenBDPM</a>
+      <nav id="navigation" aria-label="Navigation principale">
         <a href="/">Accueil</a>
         <a href="/docs/">Documentation</a>
         <a href="/playground/" aria-current="page">Playground</a>
-        <a href="/status/">Statut</a>
-        <a href="/changelog/">Changements</a>
-        <a href="/openapi.json">OpenAPI</a>
-        <button id="theme-toggle" type="button">Sombre</button>
+        <a href="/changelog/">Journal</a>
+        <a href="/status/"><span class="dot"></span>Statut</a>
       </nav>
+      <div class="actions">
+        <a href="/openapi.json" class="spec">OpenAPI <i data-icon="external"></i></a>
+        <button id="theme-toggle" class="icon" type="button" aria-label="Changer de thème"></button>
+        <button id="menu" class="icon" type="button" aria-expanded="false" aria-controls="navigation" aria-label="Menu"><i data-icon="menu"></i></button>
+      </div>
     </div>
   </header>
-
-  <main class="container" style="padding-top:1.5rem;">
-    <h1>Playground interactif</h1>
-    <p>Composez une requête réelle sur les données chargées et copiez le code équivalent.</p>
-
-    <section class="card">
-      <div class="search-bar" style="margin-bottom:0.75rem;">
-        <select id="endpoint-select" aria-label="Route API">
-          <option value="/v1/medicaments?search=doliprane&limit=5">GET /v1/medicaments?search=doliprane&amp;limit=5</option>
-          <option value="/v1/medicaments?substance=paracetamol&voie=orale&limit=5">GET /v1/medicaments?substance=paracetamol&amp;voie=orale</option>
-          <option value="/v1/medicaments/60234100">GET /v1/medicaments/60234100 (Doliprane)</option>
-          <option value="/v1/presentations/3400949497294">GET /v1/presentations/3400949497294</option>
-          <option value="/v1/ruptures?limit=10">GET /v1/ruptures</option>
-          <option value="/v1/disponibilites?statut=2&limit=10">GET /v1/disponibilites?statut=2 (tensions)</option>
-          <option value="/v1/generiques?limit=10">GET /v1/generiques</option>
-          <option value="/v1/avis-has?cis=62689214">GET /v1/avis-has?cis=62689214 (multi-avis)</option>
-          <option value="/v1/mitm?limit=10">GET /v1/mitm</option>
-          <option value="/v1/informations-importantes?limit=5">GET /v1/informations-importantes</option>
-          <option value="/v1/status">GET /v1/status</option>
-          <option value="/v1/sources">GET /v1/sources</option>
-        </select>
-        <input id="custom-path" type="text" value="/v1/medicaments?search=doliprane&limit=5" aria-label="Chemin personnalisé" />
-        <button id="run-btn" class="btn-primary" type="button">Exécuter</button>
-        <button id="copy-btn" type="button">Copier URL</button>
-      </div>
-
-      <div class="tabs">
-        <button type="button" data-lang="curl" class="active">cURL</button>
-        <button type="button" data-lang="js">JavaScript</button>
-        <button type="button" data-lang="ts">TypeScript</button>
-        <button type="button" data-lang="python">Python</button>
-      </div>
-      <pre id="pg-snippet"><code></code></pre>
-      <p id="pg-status" class="pill" style="margin-top:0.5rem;">Prêt</p>
-      <pre id="pg-output"><code></code></pre>
-    </section>
-  </main>
-
-  <footer class="site-footer">
+  <main id="contenu">
+    <div class="intro container">
+      <h1>Playground</h1>
+      <p>Testez l’API en direct et récupérez le code correspondant à votre requête.</p>
+    </div>
     <div class="container">
-      <p id="footer-meta"></p>
-      <p>Données : BDPM — Licence Ouverte Etalab v1.0. Service indépendant sans caution officielle.</p>
+      <form class="panel" id="request">
+        <div class="row">
+          <label for="endpoint">Exemples de requêtes</label>
+          <a href="/docs/?reference">Référence de l’API <i data-icon="external"></i></a>
+        </div>
+        <select id="endpoint">
+          <option value="">Requête personnalisée</option>
+          <option value="/v1/medicaments?search=doliprane&amp;limit=5" selected>Rechercher un médicament par nom</option>
+          <option value="/v1/medicaments?substance=paracetamol&amp;voie=orale&amp;limit=5">Filtrer par substance et voie d’administration</option>
+          <option value="/v1/medicaments/60234100">Ouvrir une fiche par CIS</option>
+          <option value="/v1/medicaments/60234100/historique">Historique d’un médicament</option>
+          <option value="/v1/presentations/3400935955838">Présentation par CIP13</option>
+          <option value="/v1/presentations?limit=5">Liste des présentations</option>
+          <option value="/v1/substances?search=paracetamol">Substances</option>
+          <option value="/v1/generiques?limit=5">Groupes génériques</option>
+          <option value="/v1/ruptures?limit=10">Ruptures de stock</option>
+          <option value="/v1/disponibilites?statut=2&amp;limit=10">Tensions d’approvisionnement</option>
+          <option value="/v1/avis-has?cis=60234100">Avis de la HAS</option>
+          <option value="/v1/mitm?limit=5">Médicaments d’intérêt thérapeutique majeur</option>
+          <option value="/v1/informations-importantes?limit=5">Informations importantes</option>
+          <option value="/v1/status">Statut de l’API</option>
+          <option value="/v1/sources">Fichiers sources</option>
+          <option value="/v1/changements?limit=10">Changements récents</option>
+        </select>
+        <div class="query">
+          <label class="input"><strong>GET</strong><input id="path" type="text" aria-label="Chemin de la requête" required spellcheck="false" autocomplete="off"></label>
+          <button type="submit" class="primary"><i data-icon="play"></i>Exécuter</button>
+        </div>
+        <div class="row toolbar">
+          <span id="feedback" role="status"></span>
+          <button type="button" class="link" id="copy-url"><i data-icon="copy"></i>Copier l’URL</button>
+        </div>
+      </form>
+      <div class="section">
+        <div class="code-box">
+          <div class="row">
+            <div class="languages" role="group" aria-label="Langage">
+              <button data-lang="curl" aria-pressed="true">cURL</button>
+              <button data-lang="js" aria-pressed="false">JavaScript</button>
+              <button data-lang="ts" aria-pressed="false">TypeScript</button>
+              <button data-lang="python" aria-pressed="false">Python</button>
+            </div>
+            <button class="copy" data-copy="snippet" aria-label="Copier le code"><i data-icon="copy"></i></button>
+          </div>
+          <pre tabindex="0"><code id="snippet"></code></pre>
+        </div>
+        <div id="response" hidden><div class="code-box">
+          <div class="row">
+            <strong>Réponse JSON</strong>
+            <button class="copy" data-copy="output" aria-label="Copier le JSON"><i data-icon="copy"></i></button>
+          </div>
+          <pre tabindex="0"><code id="output"></code></pre>
+        </div></div>
+      </div>
+    </div>
+  </main>
+  <footer>
+    <div class="container">
+      <div class="row">
+        <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span>OpenBDPM</a>
+        <a id="health" href="/status/"><span class="dot"></span><span>Statut de l’API</span></a>
+      </div>
+      <p>Source des données · <a href="https://base-donnees-publique.medicaments.gouv.fr/telechargement">Base de données publique des médicaments</a> · <a href="https://base-donnees-publique.medicaments.gouv.fr/docs/telechargement/licence_bdpm.pdf">Licence Ouverte Etalab 1.0</a> · Code sous licence MIT</p>
+      <p>Service indépendant, sans caution officielle de l’ANSM, de la HAS ou de l’Assurance Maladie. OpenBDPM ne vérifie pas les ordonnances. L’absence de signalement de rupture ne garantit aucun stock.</p>
     </div>
   </footer>
-
-  <script src="/assets/app.js"></script>
-  <script>
-    (function () {
-      const sel = document.getElementById('endpoint-select');
-      const custom = document.getElementById('custom-path');
-      const runBtn = document.getElementById('run-btn');
-      const copyBtn = document.getElementById('copy-btn');
-      const statusEl = document.getElementById('pg-status');
-      const outputEl = document.querySelector('#pg-output code');
-      const snippetEl = document.querySelector('#pg-snippet code');
-      let lang = 'curl';
-
-      function updateSnippet() {
-        const fullUrl = location.origin + custom.value.trim();
-        snippetEl.textContent = window.OpenBDPM.buildSnippets(fullUrl)[lang];
-      }
-
-      async function execute() {
-        const path = custom.value.trim();
-        if (!path.startsWith('/')) return;
-        updateSnippet();
-        statusEl.textContent = 'Requête en cours…';
-        statusEl.className = 'pill';
-        const t0 = performance.now();
-        try {
-          const res = await fetch(path);
-          const ms = Math.round(performance.now() - t0);
-          const text = await res.text();
-          statusEl.textContent = `HTTP ${res.status} · ${ms} ms`;
-          statusEl.className = res.ok ? 'pill pill-ok' : 'pill pill-err';
-          try {
-            outputEl.textContent = JSON.stringify(JSON.parse(text), null, 2);
-          } catch {
-            outputEl.textContent = text;
-          }
-        } catch (err) {
-          statusEl.textContent = 'Erreur réseau';
-          statusEl.className = 'pill pill-err';
-          outputEl.textContent = String(err);
-        }
-      }
-
-      sel.addEventListener('change', () => {
-        custom.value = sel.value;
-        updateSnippet();
-      });
-      custom.addEventListener('input', updateSnippet);
-      runBtn.addEventListener('click', execute);
-      copyBtn.addEventListener('click', () => window.OpenBDPM.copyText(location.origin + custom.value.trim(), copyBtn));
-      document.querySelectorAll('.tabs button[data-lang]').forEach((b) => {
-        b.addEventListener('click', () => {
-          document.querySelectorAll('.tabs button[data-lang]').forEach((x) => x.classList.remove('active'));
-          b.classList.add('active');
-          lang = b.dataset.lang;
-          updateSnippet();
-        });
-      });
-
-      updateSnippet();
-      execute();
-    })();
-  </script>
 </body>
 </html>

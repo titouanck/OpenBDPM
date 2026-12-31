@@ -1,43 +1,92 @@
 <!doctype html>
 <html lang="fr">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Documentation OpenAPI — OpenBDPM</title>
-  <link rel="stylesheet" href="/assets/styles.css" />
-  <style>
-    .scalar-wrap { min-height: calc(100vh - 64px); }
-  </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Documentation de l’API — OpenBDPM</title>
+  <meta name="description" content="Découvrez les requêtes de recherche, les codes CIS et CIP, la pagination, les erreurs et la référence OpenAPI 3.1.">
+  <link rel="icon" href="/assets/capsule.png">
+  <link rel="preload" href="/assets/geist.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    try {
+      const mode = localStorage.getItem('openbdpm_theme');
+      if (mode === 'light' || mode === 'dark') document.documentElement.dataset.theme = mode;
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script type="module" src="/assets/docs.js"></script>
 </head>
 <body>
+  <a class="skip" href="#contenu">Aller au contenu</a>
   <header class="site-header">
     <div class="container nav-row">
-      <a class="brand" href="/">OpenBDPM <span class="brand-badge">V1</span></a>
-      <nav class="nav-links" aria-label="Navigation principale">
+      <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span>OpenBDPM</a>
+      <nav id="navigation" aria-label="Navigation principale">
         <a href="/">Accueil</a>
         <a href="/docs/" aria-current="page">Documentation</a>
         <a href="/playground/">Playground</a>
-        <a href="/status/">Statut</a>
-        <a href="/changelog/">Changements</a>
-        <a href="/openapi.json">OpenAPI JSON</a>
-        <button id="theme-toggle" type="button">Sombre</button>
+        <a href="/changelog/">Journal</a>
+        <a href="/status/"><span class="dot"></span>Statut</a>
       </nav>
+      <div class="actions">
+        <a href="/openapi.json" class="spec">OpenAPI <i data-icon="external"></i></a>
+        <button id="theme-toggle" class="icon" type="button" aria-label="Changer de thème"></button>
+        <button id="menu" class="icon" type="button" aria-expanded="false" aria-controls="navigation" aria-label="Menu"><i data-icon="menu"></i></button>
+      </div>
     </div>
   </header>
-
-  <main class="scalar-wrap">
-    <script
-      id="api-reference"
-      data-url="/openapi.json"
-      data-configuration='{"theme":"kepler","layout":"modern","hideModels":false}'></script>
-    <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.89.0/dist/browser/standalone.js"></script>
-    <noscript>
-      <div class="container card" style="margin-top:1rem;">
-        <p>JavaScript est requis pour afficher Scalar. Consultez directement la spécification : <a href="/openapi.json">/openapi.json</a>.</p>
+  <main id="contenu">
+    <div class="container" id="guide">
+      <div class="intro">
+        <h1>Documentation</h1>
+        <p>L’API REST est accessible en HTTPS, sans compte ni clé. Les données sont renvoyées au format JSON.</p>
+        <div class="buttons">
+          <a href="?reference" class="btn primary">Référence complète <i data-icon="arrow"></i></a>
+          <a href="/openapi.json" class="btn">OpenAPI 3.1 <i data-icon="external"></i></a>
+        </div>
       </div>
-    </noscript>
+      <section class="panel">
+        <h2>Premières requêtes</h2>
+        <p>Ajoutez le chemin de votre choix à <code>https://openbdpm.korch.app</code>. Si vous connaissez le code CIS, vous pouvez ouvrir la fiche directement.</p>
+        <div class="examples">
+          <a href="/playground/?path=%2Fv1%2Fmedicaments%3Fsearch%3Ddoliprane"><span>Rechercher par nom<code>GET /v1/medicaments?search=doliprane</code></span><i data-icon="play"></i></a>
+          <a href="/playground/?path=%2Fv1%2Fmedicaments%2F60234100"><span>Consulter une fiche par CIS<code>GET /v1/medicaments/60234100</code></span><i data-icon="play"></i></a>
+          <a href="/playground/?path=%2Fv1%2Fpresentations%2F3400935955838"><span>Retrouver une boîte par CIP<code>GET /v1/presentations/3400935955838</code></span><i data-icon="play"></i></a>
+        </div>
+      </section>
+      <section class="section">
+        <h2>Lire la réponse</h2>
+        <p>Le champ <code>data</code> contient le résultat. Dans <code>meta</code>, retrouvez la version des données, les dates de contrôle et l’attribution de la source.</p>
+        <h3>Préciser une recherche</h3>
+        <p>Les paramètres <code>search</code> et <code>substance</code> acceptent jusqu’à 12 termes au total. Pour une correspondance exacte, utilisez le code CIS ou CIP. La recherche par nom accepte les fautes légères. Vérifiez le libellé complet et le code du résultat avant de l’utiliser.</p>
+        <p>Les filtres <code>smr</code> et <code>asmr</code> portent sur la valeur exacte du niveau dans au moins un avis du dossier. La réponse inclut tous les avis de ce dossier.</p>
+        <h3>Parcourir les listes</h3>
+        <p>Les listes paginées renvoient 20 résultats par défaut. Utilisez <code>limit</code> (1 à 100) et <code>page</code> (1 à 500). Le nombre de pages figure dans <code>meta.pagination.totalPages</code>. Pour une copie intégrale, utilisez les <a href="/#exports">exports</a>.</p>
+        <h3>Gérer les erreurs</h3>
+        <p>En cas d’erreur, consultez <code>error.code</code> et <code>error.message</code>.</p>
+        <dl class="glossary">
+          <dt>400</dt><dd>Vérifiez les paramètres de la requête.</dd>
+          <dt>404</dt><dd>La ressource est introuvable. Vérifiez le chemin ou le code demandé.</dd>
+          <dt>429</dt><dd>Respectez le délai en secondes indiqué dans l’en-tête <code>Retry-After</code>.</dd>
+          <dt>500</dt><dd>Erreur interne. Réessayez dans quelques instants.</dd>
+          <dt>503</dt><dd>Les données sont indisponibles. Consultez le <a href="/status/">statut du service</a>.</dd>
+        </dl>
+      </section>
+    </div>
+    <div id="reference" hidden>
+      <div class="container row toolbar"><a href="/docs/">← Démarrage rapide</a><a href="/openapi.json">OpenAPI JSON <i data-icon="external"></i></a></div>
+      <div id="scalar"><p class="container" role="status">Chargement de la référence…</p></div>
+    </div>
   </main>
-
-  <script src="/assets/app.js"></script>
+  <footer>
+    <div class="container">
+      <div class="row">
+        <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span>OpenBDPM</a>
+        <a id="health" href="/status/"><span class="dot"></span><span>Statut de l’API</span></a>
+      </div>
+      <p>Source des données · <a href="https://base-donnees-publique.medicaments.gouv.fr/telechargement">Base de données publique des médicaments</a> · <a href="https://base-donnees-publique.medicaments.gouv.fr/docs/telechargement/licence_bdpm.pdf">Licence Ouverte Etalab 1.0</a> · Code sous licence MIT</p>
+      <p>Service indépendant, sans caution officielle de l’ANSM, de la HAS ou de l’Assurance Maladie. OpenBDPM ne vérifie pas les ordonnances. L’absence de signalement de rupture ne garantit aucun stock.</p>
+    </div>
+  </footer>
 </body>
 </html>

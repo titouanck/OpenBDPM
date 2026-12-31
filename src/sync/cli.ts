@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { parseAllBdpmFiles } from '../shared/bdpm-parsers.js';
 import { BDPM_SOURCES } from '../shared/constants.js';
 import { CloudflareD1HttpDb, LocalSqliteDb, type SyncDb } from './d1-client.js';
@@ -13,10 +14,21 @@ function findLocalWranglerSqlite(): string | null {
   const dir = '.wrangler/state/v3/d1/miniflare-D1DatabaseObject';
   try {
     const entries = readdirSync(dir)
-      .filter((f) => f.endsWith('.sqlite'))
+      .filter((f) => f.endsWith('.sqlite') && f !== 'metadata.sqlite')
       .map((f) => ({ path: join(dir, f), mtime: statSync(join(dir, f)).mtimeMs }))
       .sort((a, b) => b.mtime - a.mtime);
-    return entries[0]?.path ?? null;
+    for (const entry of entries) {
+      // Wrangler peut laisser plusieurs bases locales, dont une sans migrations.
+      const candidate = new DatabaseSync(entry.path, { readOnly: true });
+      try {
+        if (candidate.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='active_pointer'").get()) {
+          return entry.path;
+        }
+      } finally {
+        candidate.close();
+      }
+    }
+    return null;
   } catch {
     return null;
   }
@@ -108,6 +120,9 @@ async function main(): Promise<void> {
     }
 
     const storage = createStorage();
+    if ((db instanceof CloudflareD1HttpDb) !== (storage instanceof R2S3Storage)) {
+      throw new Error('Configuration incomplète. D1 et R2 doivent tous deux être locaux ou distants.');
+    }
     const result = await runSync({
       mode: command === 'replay' ? 'replay' : 'online',
       db,

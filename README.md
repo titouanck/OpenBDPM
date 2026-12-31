@@ -2,11 +2,11 @@
 
 API REST française **gratuite, sans compte ni clé**, construite à partir des 11 fichiers officiels de la [Base de Données Publique des Médicaments (BDPM)](https://base-donnees-publique.medicaments.gouv.fr/telechargement).
 
-Un développeur peut rechercher un médicament puis ouvrir sa fiche complète en **deux requêtes** :
+Avec un code CIS, la fiche est accessible directement. La recherche par nom permet de retrouver ce code.
 
 ```bash
-curl "http://localhost:8787/v1/medicaments?search=doliprane"
-curl "http://localhost:8787/v1/medicaments/60234100"
+curl "https://openbdpm.korch.app/v1/medicaments?search=doliprane"
+curl "https://openbdpm.korch.app/v1/medicaments/60234100"
 ```
 
 > **Service indépendant** : aucune caution officielle de l’ANSM, de la HAS ou de l’Assurance Maladie.
@@ -17,12 +17,12 @@ curl "http://localhost:8787/v1/medicaments/60234100"
 ## Architecture
 
 - **Public (Cloudflare Workers + Static Assets + D1 + R2 privé)** : API Hono/Zod en TypeScript strict, SQL paramétré MVCC (`active_pointer` atomique), index inversé `search_tokens` par préfixe, purge automatique des anciennes révisions, OpenAPI 3.1.0, documentation Scalar figée (`@1.89.0`), playground, statut temps réel.
-- **Synchronisation privée (Google Cloud Run Jobs + Cloud Scheduler)** : exécution horaire `17 * * * *` UTC en `europe-west1` (0 retry, OAuth restreint, Secret Manager, aucune URL publique).
+- **Synchronisation privée** sur Scaleway Serverless Jobs en `fr-par`, toutes les heures à la minute 42. Le job `openbdpm-sync` publie les données après validation des fichiers et des exports.
 - **GitHub** : code source uniquement (aucun GitHub Actions, webhook ou stockage de données).
 
 Voir aussi :
 - [docs/bdpm-mapping.md](docs/bdpm-mapping.md) — audit réel des 11 fichiers BDPM et divergences PDF/données.
-- [docs/costs-and-architecture.md](docs/costs-and-architecture.md) — comparatif D1 et chiffrage 31 jours (objectif 0 €).
+- [docs/costs-and-architecture.md](docs/costs-and-architecture.md) — comparatif D1 et estimation historique du déploiement GCP.
 - [docs/restore-guide.md](docs/restore-guide.md) — rollback, rejeu hors ligne et procédure d’urgence.
 
 ---
@@ -54,8 +54,9 @@ npm run dev
 npm run typecheck
 npm test              # tests unitaires et d'intégration hors ligne (fixtures)
 npm run test:real     # tests séparés sur les 11 vrais fichiers BDPM
-npm run build         # build TypeScript du job GCP
+npm run build         # build TypeScript du job Scaleway
 npm run deploy:dry-run
+node scripts/check-public.mjs  # contrôle en lecture de la production, après déploiement
 ```
 
 ## Déploiement (à exécuter uniquement après autorisation explicite)
@@ -69,12 +70,12 @@ npm run db:migrate:remote
 npm run deploy
 ```
 
-### Google Cloud (synchronisation privée)
+### Scaleway (synchronisation privée)
+
+Le Dockerfile historique est dans `deploy/gcp/`. Construire pour `linux/amd64`, utiliser un tag de version distinct et tester l’image avant de mettre à jour le job existant. Ne pas relancer les scripts GCP.
+
 ```bash
-export GCP_PROJECT_ID="votre-projet-gcp"
-export GCP_REGION="europe-west1"
-# Créer d'abord les 6 secrets dans Secret Manager (sans les exposer en argument/logs)
-bash deploy/gcp/deploy-gcp.sh
+docker build --platform linux/amd64 -f deploy/gcp/Dockerfile -t openbdpm-sync:local .
 ```
 
 ## Licences

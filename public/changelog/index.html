@@ -1,93 +1,70 @@
 <!doctype html>
 <html lang="fr">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Journal des changements — OpenBDPM</title>
-  <link rel="stylesheet" href="/assets/styles.css" />
+  <meta name="description" content="Suivez les ajouts, modifications et retraits observés dans la BDPM et consultez les versions de l’API.">
+  <link rel="icon" href="/assets/capsule.png">
+  <link rel="preload" href="/assets/geist.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    try {
+      const mode = localStorage.getItem('openbdpm_theme');
+      if (mode === 'light' || mode === 'dark') document.documentElement.dataset.theme = mode;
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script type="module" src="/assets/changelog.js"></script>
 </head>
 <body>
+  <a class="skip" href="#contenu">Aller au contenu</a>
   <header class="site-header">
     <div class="container nav-row">
-      <a class="brand" href="/">OpenBDPM <span class="brand-badge">V1</span></a>
-      <nav class="nav-links" aria-label="Navigation principale">
+      <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span>OpenBDPM</a>
+      <nav id="navigation" aria-label="Navigation principale">
         <a href="/">Accueil</a>
         <a href="/docs/">Documentation</a>
         <a href="/playground/">Playground</a>
-        <a href="/status/">Statut</a>
-        <a href="/changelog/" aria-current="page">Changements</a>
-        <a href="/openapi.json">OpenAPI</a>
-        <button id="theme-toggle" type="button">Sombre</button>
+        <a href="/changelog/" aria-current="page">Journal</a>
+        <a href="/status/"><span class="dot"></span>Statut</a>
       </nav>
+      <div class="actions">
+        <a href="/openapi.json" class="spec">OpenAPI <i data-icon="external"></i></a>
+        <button id="theme-toggle" class="icon" type="button" aria-label="Changer de thème"></button>
+        <button id="menu" class="icon" type="button" aria-expanded="false" aria-controls="navigation" aria-label="Menu"><i data-icon="menu"></i></button>
+      </div>
     </div>
   </header>
-
-  <main class="container" style="padding-top:1.5rem;">
-    <h1>Journal des changements</h1>
-    <p>Historique des modifications détectées dans la BDPM (à partir de la première observation).</p>
-
-    <section class="card">
-      <h2>Notes de version de l’API</h2>
-      <ul>
-        <li><strong>v1.0.0</strong> : API publique complète couvrant les 11 familles BDPM, MVCC atomique, recherche tolérante aux fautes légères, exports JSON/CSV(ZIP)/SQLite, Scalar et statut temps réel.</li>
-      </ul>
-    </section>
-
-    <section class="card">
-      <h2>Derniers changements de données</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Version</th>
-              <th>Type</th>
-              <th>Entité</th>
-              <th>Date officielle</th>
-              <th>Date détection</th>
-            </tr>
-          </thead>
-          <tbody id="changes-body">
-            <tr><td colspan="5">Chargement…</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-  </main>
-
-  <footer class="site-footer">
+  <main id="contenu">
+    <div class="intro container">
+      <h1>Journal des changements</h1>
+      <p>Les changements sont enregistrés à partir de la première publication sur OpenBDPM.</p>
+    </div>
     <div class="container">
-      <p id="footer-meta"></p>
-      <p>Données : BDPM — Licence Ouverte Etalab v1.0. Service indépendant sans caution officielle.</p>
+      <section class="panel">
+        <div class="row">
+          <h2>Mises à jour des données</h2>
+          <a href="/v1/changements">Voir le JSON <i data-icon="external"></i></a>
+        </div>
+        <div class="records" id="changes" aria-live="polite">Chargement…</div>
+        <div class="pager"></div>
+      </section>
+      <section class="section">
+        <h2>Versions de l’API</h2>
+        <h3>v1.0.0</h3>
+        <p>La première version permet de rechercher un médicament, de consulter ses présentations, les avis de la HAS et les signalements de rupture. Les 11 fichiers de la BDPM sont aussi disponibles en <a href="/#exports">JSON, CSV et SQLite</a>.</p>
+      </section>
+    </div>
+  </main>
+  <footer>
+    <div class="container">
+      <div class="row">
+        <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span>OpenBDPM</a>
+        <a id="health" href="/status/"><span class="dot"></span><span>Statut de l’API</span></a>
+      </div>
+      <p>Source des données · <a href="https://base-donnees-publique.medicaments.gouv.fr/telechargement">Base de données publique des médicaments</a> · <a href="https://base-donnees-publique.medicaments.gouv.fr/docs/telechargement/licence_bdpm.pdf">Licence Ouverte Etalab 1.0</a> · Code sous licence MIT</p>
+      <p>Service indépendant, sans caution officielle de l’ANSM, de la HAS ou de l’Assurance Maladie. OpenBDPM ne vérifie pas les ordonnances. L’absence de signalement de rupture ne garantit aucun stock.</p>
     </div>
   </footer>
-
-  <script src="/assets/app.js"></script>
-  <script>
-    (function () {
-      const esc = window.OpenBDPM.escapeHtml;
-      fetch('/v1/changements?limit=50')
-        .then((r) => r.json())
-        .then((payload) => {
-          const rows = Array.isArray(payload.data) ? payload.data : [];
-          const tbody = document.getElementById('changes-body');
-          if (rows.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="5">Aucun changement enregistré.</td></tr>';
-            return;
-          }
-          tbody.innerHTML = rows.map((c) => `
-            <tr>
-              <td>v${esc(c.version)}</td>
-              <td>${esc(c.typeChangement)}</td>
-              <td><code>${esc(c.typeEntite)}:${esc(c.identifiantEntite)}</code></td>
-              <td>${esc(c.dateOfficielle || '-')}</td>
-              <td>${esc(c.dateDetection)}</td>
-            </tr>
-          `).join('');
-        })
-        .catch(() => {
-          document.getElementById('changes-body').innerHTML = '<tr><td colspan="5">Impossible de charger les changements.</td></tr>';
-        });
-    })();
-  </script>
 </body>
 </html>

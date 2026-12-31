@@ -30,7 +30,7 @@ import type {
   SourceFileMetadata,
 } from '../shared/types.js';
 import { sha256NodeBytes, sha256NodeText } from './crypto-node.js';
-import type { SqlParam, SqlStatement, SyncDb } from './d1-client.js';
+import type { SqlParam, SyncDb } from './d1-client.js';
 import {
   extractFilenameFromDisposition,
   parseDownloadPageHtml,
@@ -87,6 +87,7 @@ interface SnapshotPayload {
   readonly sources: SourceFileMetadata[];
   readonly unknownResources: DiscoveredResource[];
   readonly missingSources: BdpmSourceId[];
+  readonly revalidatedStatics?: boolean;
 }
 
 interface CursorState {
@@ -121,24 +122,19 @@ function utcDay(date: Date): string {
 async function acquireLock(db: SyncDb, ownerId: string, now: Date, ttlMs: number): Promise<boolean> {
   const nowIso = now.toISOString();
   const expiresIso = new Date(now.getTime() + ttlMs).toISOString();
-  const existing = await db.query<{ owner_id: string; expires_at: string }>(
-    'SELECT owner_id, expires_at FROM sync_locks WHERE lock_name = ?',
-    [LOCK_NAME]
-  );
-  const current = existing[0];
-  if (current && current.expires_at > nowIso && current.owner_id !== ownerId) {
-    return false;
-  }
-  await db.execute(
+  // Un seul UPSERT conditionnel, même en cas de deux démarrages simultanés.
+  const result = await db.execute(
     `INSERT INTO sync_locks (lock_name, owner_id, acquired_at, expires_at)
      VALUES (?, ?, ?, ?)
      ON CONFLICT(lock_name) DO UPDATE SET
        owner_id = excluded.owner_id,
        acquired_at = excluded.acquired_at,
-       expires_at = excluded.expires_at`,
+       expires_at = excluded.expires_at
+     WHERE sync_locks.expires_at <= excluded.acquired_at
+        OR sync_locks.owner_id = excluded.owner_id`,
     [LOCK_NAME, ownerId, nowIso, expiresIso]
   );
-  return true;
+  return result.changes > 0;
 }
 
 async function releaseLock(db: SyncDb, ownerId: string): Promise<void> {
@@ -855,6 +851,7 @@ async function collectFiles(
   return {
     snapshot: {
       pageDate: discovery.pageDate,
+      revalidatedStatics: mustRevalidateStatics,
       collectedAt: fetchedAt,
       sources,
       unknownResources: discovery.unknownResources,
@@ -1097,7 +1094,7 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
           const prevManifest = JSON.parse(activeRel[0].manifest_json) as { sources: SourceFileMetadata[] };
           const prevMap = new Map(prevManifest.sources.map((s) => [s.sourceId, s.sha256]));
           const allSame = snapshot.sources.every((s) => prevMap.get(s.sourceId) === s.sha256);
-          if (allSame && snapshot.unknownResources.length === 0) {
+          if (allSame) {
             const finishIso = nowFn().toISOString();
             const m = options.db.getMetrics();
             await addDailyUsage(options.db, day, m.rowsWritten, m.rowsRead, finishIso);
@@ -1106,10 +1103,11 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
                SET last_attempt_status = 'no_change',
                    last_attempt_error = NULL,
                    last_success_at = ?,
+                   last_static_revalidate_at = COALESCE(?, last_static_revalidate_at),
                    consecutive_failures = 0,
                    updated_at = ?
                WHERE id = 1`,
-              [finishIso, finishIso]
+              [finishIso, snapshot.revalidatedStatics ? snapshot.collectedAt : null, finishIso]
             );
             await options.db.execute(
               `UPDATE sync_runs
@@ -1137,12 +1135,6 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       targetRev = (maxRevRow[0]?.max_rev ?? 0) + 1;
       jobId = randomUUID();
       cursor = { tableIndex: 0, phase: 'close', rowOffset: 0, filesChanged: 0 };
-
-      await options.db.execute(
-        `INSERT INTO sync_progress (job_id, target_rev, mode, snapshot_json, cursor_json, status, started_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'in_progress', ?, ?)`,
-        [jobId, targetRev, options.mode, JSON.stringify(snapshot), JSON.stringify(cursor), startDate.toISOString(), startDate.toISOString()]
-      );
     }
 
     const loadSource = createSourceLoader(options.storage, snapshot);
@@ -1170,6 +1162,14 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       throw new Error(`Validation bloquante échouée : ${msg}`);
     }
 
+    // Un instantané rejeté ne doit pas bloquer les collectes suivantes.
+    if (!resumedFromCursor) {
+      await options.db.execute(
+        `INSERT INTO sync_progress (job_id, target_rev, mode, snapshot_json, cursor_json, status, started_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'in_progress', ?, ?)`,
+        [jobId, targetRev, options.mode, JSON.stringify(snapshot), JSON.stringify(cursor), startDate.toISOString(), startDate.toISOString()]
+      );
+    }
     const { enrichedSources, validCisSet } = validation;
 
     let filesChanged = enrichedSources.length;
@@ -1202,29 +1202,34 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       ]
     );
 
-    const changesToLog: ChangeEntry[] = [];
     const baseUsage = await getDailyUsage(options.db, day);
 
     for (let tIdx = cursor.tableIndex; tIdx < TABLE_PLAN_COUNT; tIdx++) {
       const plan = await buildTablePlanAt(tIdx, loadSource, validCisSet, officialDateBySource);
-      const selectCols = [...plan.pkCols, 'content_hash'].join(', ');
+      const changesToLog: ChangeEntry[] = [];
+      const trackChanges = activeRev !== null && !['search_term', 'search_token', 'voie'].includes(plan.entityType);
+      const hasCis = plan.insertCols.includes('cis');
+      const selectCols = [...new Set([...plan.pkCols, 'content_hash', 'valid_to_rev', ...(trackChanges && hasCis ? ['cis'] : [])])].join(', ');
 
       // Lecture paginée par rowid pour ne jamais dépasser la taille de réponse HTTP D1
       // (notamment pour search_tokens ~220k lignes lors des révisions >= 2).
-      const activeMap = new Map<string, { hash: string; pkValues: SqlParam[] }>();
+      const activeMap = new Map<string, { hash: string; pkValues: SqlParam[]; closed: boolean; cis: string | null }>();
       let lastRowId = 0;
       const PAGE_SIZE = 10_000;
       while (true) {
         const chunk = await options.db.query<Record<string, SqlParam>>(
           `SELECT rowid AS _rid, ${selectCols} FROM ${plan.table}
-           WHERE valid_to_rev IS NULL AND valid_from_rev < ? AND rowid > ?
+           WHERE (valid_to_rev IS NULL OR valid_to_rev = ?) AND valid_from_rev < ? AND rowid > ?
            ORDER BY rowid ASC LIMIT ?`,
-          [targetRev, lastRowId, PAGE_SIZE]
+          [targetRev, targetRev, lastRowId, PAGE_SIZE]
         );
         if (chunk.length === 0) break;
         for (const r of chunk) {
           const pkVals = plan.pkCols.map((c) => r[c] ?? null);
-          activeMap.set(pkVals.join('\x1f'), { hash: String(r.content_hash ?? ''), pkValues: pkVals });
+          activeMap.set(pkVals.join('\x1f'), {
+            hash: String(r.content_hash ?? ''), pkValues: pkVals,
+            closed: r.valid_to_rev !== null, cis: r.cis == null ? null : String(r.cis),
+          });
           lastRowId = Number(r._rid ?? lastRowId);
         }
         if (chunk.length < PAGE_SIZE) break;
@@ -1240,7 +1245,7 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
         const existing = activeMap.get(row.pkKey);
         if (existing && existing.hash === row.hash) continue;
         toInsert.push(row);
-        if (activeRev !== null && plan.entityType !== 'search_term' && plan.entityType !== 'search_token' && plan.entityType !== 'voie') {
+        if (trackChanges) {
           changesToLog.push({
             entityType: plan.entityType,
             entityId: row.entityId,
@@ -1256,12 +1261,12 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       for (const [pkKey, existing] of activeMap.entries()) {
         const target = targetMap.get(pkKey);
         if (!target || target.hash !== existing.hash) {
-          toClose.push(existing.pkValues);
-          if (!target && activeRev !== null && plan.entityType !== 'search_term' && plan.entityType !== 'search_token' && plan.entityType !== 'voie') {
+          if (!existing.closed) toClose.push(existing.pkValues);
+          if (!target && trackChanges) {
             changesToLog.push({
               entityType: plan.entityType,
               entityId: existing.pkValues.join(':'),
-              cis: plan.entityType === 'medicament' ? String(existing.pkValues[0] ?? '') : null,
+              cis: existing.cis,
               changeType: 'removed',
               dateOfficielle: null,
               summary: {},
@@ -1274,8 +1279,7 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       const startPhase = tIdx === cursor.tableIndex ? cursor.phase : 'close';
       const startOffset = tIdx === cursor.tableIndex ? cursor.rowOffset : 0;
 
-      // En phase 'close', activeMap ne contient déjà que les lignes non encore fermées
-      // (valid_to_rev IS NULL) : on repart donc toujours de 0 en cas de reprise.
+      // Garder les anciennes lignes fermées pour le diff, mais ne fermer que celles encore ouvertes.
       if (startPhase === 'close') {
         for (let off = 0; off < toClose.length; off += batchSize) {
           const metricsNow = options.db.getMetrics();
@@ -1301,8 +1305,8 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
           const slice = toClose.slice(off, off + batchSize);
           await options.db.batch(
             slice.map((pkVals) => ({
-              sql: `UPDATE ${plan.table} SET valid_to_rev = ? WHERE ${wherePk} AND valid_to_rev IS NULL`,
-              params: [targetRev, ...pkVals],
+              sql: `UPDATE ${plan.table} SET valid_to_rev = ? WHERE ${wherePk} AND valid_to_rev IS NULL AND valid_from_rev < ?`,
+              params: [targetRev, ...pkVals, targetRev],
             }))
           );
         }
@@ -1351,6 +1355,41 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
         }
       }
 
+      // Journaliser avant d’avancer le curseur. La révision reste invisible aux
+      // lecteurs jusqu’à la bascule. Le compteur protège aussi les retries HTTP.
+      if (changesToLog.length) {
+        const [staged] = await options.db.query<{ n: number }>(
+          'SELECT COUNT(*) AS n FROM changes WHERE rev = ? AND entity_type = ?',
+          [targetRev, plan.entityType]
+        );
+        for (let off = staged?.n ?? 0; off < changesToLog.length; off += batchSize) {
+          const chunk = changesToLog.slice(off, off + batchSize);
+          const metrics = options.db.getMetrics();
+          const pausedReason = checkLimits({
+            startMs, nowMs: nowFn().getTime(), maxRunDurationMs,
+            projectedWrites: baseUsage.written + metrics.rowsWritten + chunk.length * 3,
+            writeBudget: dailyWriteBudget,
+            currentReads: baseUsage.read + metrics.rowsRead, readBudget: dailyReadBudget,
+          });
+          if (pausedReason) {
+            return await pauseAndSave({
+              options, runId, day, jobId, targetRev, snapshot,
+              cursor: { tableIndex: tIdx, phase: 'insert', rowOffset: toInsert.length, filesChanged },
+              pausedReason, filesChecked, filesChanged, anomalies: validation.anomalies,
+              nowIso: nowFn().toISOString(),
+            });
+          }
+          await options.db.execute(
+            `INSERT INTO changes (rev, entity_type, entity_id, cis, change_type, date_officielle, date_detection, summary_json)
+             SELECT ?, ?, value ->> '$.entityId', value ->> '$.cis', value ->> '$.changeType',
+                    value ->> '$.dateOfficielle', ?, value -> '$.summary'
+             FROM json_each(?)
+             WHERE (SELECT COUNT(*) FROM changes WHERE rev = ? AND entity_type = ?) = ?`,
+            [targetRev, plan.entityType, snapshot.collectedAt, JSON.stringify(chunk), targetRev, plan.entityType, off]
+          );
+        }
+      }
+
       cursor = { tableIndex: tIdx + 1, phase: 'close', rowOffset: 0, filesChanged };
       await options.db.execute(
         'UPDATE sync_progress SET cursor_json = ?, updated_at = ? WHERE job_id = ?',
@@ -1392,27 +1431,17 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       exportArtifacts = exportsResult.artifacts;
     }
 
-    if (changesToLog.length > 0) {
-      const capped = changesToLog.slice(0, 5000);
-      const stmts: SqlStatement[] = capped.map((ch) => ({
-        sql: `INSERT INTO changes (rev, entity_type, entity_id, cis, change_type, date_officielle, date_detection, summary_json)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        params: [
-          targetRev, ch.entityType, ch.entityId, ch.cis, ch.changeType,
-          ch.dateOfficielle, publishIso, JSON.stringify(ch.summary),
-        ],
-      }));
-      await options.db.batch(stmts);
-    } else if (activeRev === null) {
+    if (activeRev === null) {
       await options.db.execute(
         `INSERT INTO changes (rev, entity_type, entity_id, cis, change_type, date_officielle, date_detection, summary_json)
-         VALUES (?, 'release', ?, NULL, 'added', ?, ?, ?)`,
+         SELECT ?, 'release', ?, NULL, 'added', ?, ?, ?
+         WHERE NOT EXISTS (SELECT 1 FROM changes WHERE rev = ?)`,
         [
           targetRev,
           String(targetRev),
           snapshot.pageDate,
           publishIso,
-          JSON.stringify({ message: 'Import initial OpenBDPM', counts: validation.counts }),
+          JSON.stringify({ message: 'Import initial OpenBDPM', counts: validation.counts }), targetRev,
         ]
       );
     }
@@ -1445,8 +1474,8 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
     }
 
     await options.db.execute(
-      `UPDATE active_pointer SET previous_rev = active_rev, active_rev = ?, updated_at = ? WHERE id = 1`,
-      [targetRev, publishIso]
+      `UPDATE active_pointer SET previous_rev = active_rev, active_rev = ?, updated_at = ? WHERE id = 1 AND active_rev IS NOT ?`,
+      [targetRev, publishIso, targetRev]
     );
 
     await options.db.execute(
@@ -1478,11 +1507,11 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
            last_success_at = ?,
            last_published_at = ?,
            last_published_rev = ?,
-           last_static_revalidate_at = ?,
+           last_static_revalidate_at = COALESCE(?, last_static_revalidate_at),
            consecutive_failures = 0,
            updated_at = ?
        WHERE id = 1`,
-      [publishIso, publishIso, targetRev, publishIso, publishIso]
+      [publishIso, publishIso, targetRev, snapshot.revalidatedStatics ? snapshot.collectedAt : null, publishIso]
     );
 
     await options.db.execute(

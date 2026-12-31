@@ -39,4 +39,4 @@ Affiche `active_pointer`, `sync_state`, la consommation quotidienne enregistrée
 - En cas d’indisponibilité de `base-donnees-publique.medicaments.gouv.fr`, le job échoue proprement, conserve la dernière révision valide et incrémente `consecutive_failures`.
 - L’API publique **continue de servir** la dernière révision valide.
 - `/v1/status` (jamais mis en cache) calcule le retard en temps réel et passe automatiquement en `etat: "degrade"` après **2 cycles horaires manqués (> 130 min)**.
-- Pour couper en urgence la synchronisation GCP : `deploy/gcp/shutdown-gcp.sh`.
+- Pour suspendre la synchronisation, désactiver le déclencheur `hourly-sync` du job Scaleway `openbdpm-sync` en région `fr-par`.

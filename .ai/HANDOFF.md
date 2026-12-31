@@ -1,6 +1,8 @@
-# Handoff
-
-- **Date / Agent** : 2026-12-31 / Antigravity
-- **Dernier état** : Production déployée (`https://openbdpm.korch.app`, D1 `openbdpm`, R2 `openbdpm-raw`, Scaleway Serverless Job `openbdpm-sync` sur cron `42 * * * *` UTC). Premier run réussi (`66 864 / 398 200` écritures, `15 884/15 884` `medicament_fiches`, curseur `tableIndex: 1, rowOffset: 4800`). Bug de reprise en milieu de table corrigé et poussé (`rg.fr-par.scw.cloud/openbdpm/sync:v1`).
-- **Vérifications** : `typecheck`, `build`, `npm test` (18/18), `npm run test:real` (3/3), HTTP 200 sur `/`, `/docs/`, `/v1/status`, `/openapi.json`, D1 sans verrou actif, `colima` arrêté.
-- **Prochaine étape** : Laisser le cron Scaleway finir le remplissage initial gratuit (~85k écritures/jour) jusqu’au **4 janvier 2027 matin**, puis vérifier `GET /v1/status` (`etat: "ok"`, `versionActive: 1`), `?search=doliprane`, `/v1/medicaments/60234100` et `/v1/export?format=sqlite` (+ supprimer l’ancien projet GCP `openbdpm-sync`).
+# OpenBDPM — passation du 31/12/2026, 15 h 47 UTC
+- En ligne https://openbdpm.korch.app — Worker a593a347-7182-4c7f-baa9-3cb765676137, D1 rév. 1. Site, API et synchro relus et commités sur la branche `claude/project-thread-70tyse`, à fusionner dans main.
+- Cycle 15:42 UTC exécuté (15 s, 11 sources). Vrai changement détecté : presentations 20 927 → 20 903, disponibilites 712 → 706. Rév. 2 en `staging`, `paused_budget` avant toute écriture de données (647k écritures le 31/12 vs plafond 85k). Verrou libéré.
+- PRIORITÉ — reprise attendue au cycle de 00:42 UTC le 01/01. `/v1/status` passera en `degrade` vers 16:55 UTC (contrôle réussi > 130 min) sans panne, et check-public.mjs échouera d'ici là. Ensuite vérifier rév. 2 active, journal `changes` sans doublons, historique CIS, 3 exports, retour à `ok`. Aucun lancement manuel ni hausse du plafond sans accord.
+- Revalidé — typecheck, build, dry-run, tests unitaires et 8 réels, check-public (35 appels, 18 routes) en production et en local. Aucun problème bloquant à la revue Git, pas de secret repéré.
+- Métriques — D1 31/12 : 1,27 M lignes lues, 647k écrites, base 105 Mo. R2 120 Mo, 15 objets. Worker CPU P50 1,6 ms, P99 15,3 ms le 31/12, au-dessus des 10 ms du plan Free : à traiter avant tout retour Free. Aucun test de charge fait. Scaleway décembre : 895 vCPU-s, 858 Go-s, 0,02 € couvert par l'offre gratuite.
+- Dev local — HTTP 500 car Wrangler ouvre une base D1 vide (f4c7…), l'import étant dans l'ancienne (9ba2…). Recette validée dans une copie : `npm run db:migrate:local`, `D1_DAILY_WRITE_BUDGET=1000000 npm run sync:replay`, puis `wrangler r2 object put … --local` des 3 exports. Non appliquée au dossier réel.
+- Ancien projet GCP contrôlé par Titouan le 31/12, OK. Plan Cloudflare payant disponible encore ~30 jours (vers le 30/01/2027) : régler le CPU avant cette échéance ou garder le plan payant.
