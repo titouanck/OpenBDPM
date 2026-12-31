@@ -106,13 +106,12 @@ svg.glyph { width: 18px; height: 18px; flex: none; vertical-align: middle }
 .brand, .row > .brand { color: var(--ink); font-size: 22px; font-weight: 725; letter-spacing: -.055em; gap: 12px }
 .brand:hover, #navigation a:hover, .spec:hover { text-decoration: none }
 .brand-mark {
-  display: inline-block;
-  transform: rotate(-42deg);
-  width: 34px;
-  height: 18px;
-  border: 3px solid var(--blue);
-  border-radius: 24px;
-  background: linear-gradient(90deg, transparent 47%, var(--blue) 47%);
+  flex: none;
+  width: 39px;
+  height: 39px;
+  background: var(--blue);
+  -webkit-mask: url(logo.svg) center / contain no-repeat;
+  mask: url(logo.svg) center / contain no-repeat;
 }
 #navigation { display: flex; align-self: stretch; gap: clamp(18px, 2.5vw, 34px) }
 #navigation a, .spec, #health {
@@ -276,7 +275,7 @@ footer { margin-top: 65px; padding: 34px 0 40px; border-top: 1px solid var(--bor
 footer p { max-width: none; font-size: 13px }
 footer .row { margin-bottom: 18px }
 footer .row .brand { font-size: 18px }
-footer .brand-mark { width: 27px; height: 15px }
+footer .brand-mark { width: 32px; height: 32px }
 
 /* Documentation, requêtes et suivi */
 .intro { padding-block: 55px 34px }
@@ -375,7 +374,7 @@ pre code { font-size: 13px }
   .orbit, .art::after, .art::before { display: none }
   .pitch p { max-width: 100%; margin-top: 24px }
   .brand { font-size: 20px; gap: 9px }
-  .brand-mark { width: 29px; height: 16px }
+  .brand-mark { width: 34px; height: 34px }
   .nav-row { min-height: 63px; gap: 4px }
   .spec { font-size: 13px }
   .actions { gap: 3px }
