@@ -208,6 +208,29 @@ describe('End-to-end sync engine + Worker API', () => {
     db.close();
   });
 
+  it('describes removed rows with their public identifier and last known label', async () => {
+    const db = createTestDb(sqlitePath);
+    const opts = { mode: 'replay' as const, db, storage, localRawDir: rawDir, allowSmallFixture: true };
+    expect((await runSync(opts)).status).toBe('completed');
+    const cip = join(rawDir, 'CIS_CIP_bdpm.txt');
+    const kept = readFileSync(cip, 'utf8').split('\n').filter(l => !l.includes('3400922222222'));
+    writeFileSync(cip, kept.join('\n'));
+    writeFileSync(join(rawDir, 'CIS_CIP_Dispo_Spec.txt'),
+      '60234100\t3400935955838\t2\tTension d’approvisionnement\t10/12/2026\t12/12/2026\t\thttps://ansm.sante.fr/tension\n');
+    expect((await runSync(opts)).status).toBe('completed');
+    const env = makeWorkerEnv(sqlitePath, storage);
+    const { data } = await (await app.request('/v1/changements?since=2&limit=100', {}, env)).json() as { data: { typeChangement: string }[] };
+    const removed = data.filter(item => item.typeChangement === 'removed');
+    expect(removed).toHaveLength(2);
+    expect(removed).toEqual(expect.arrayContaining([
+      expect.objectContaining({ typeEntite: 'disponibilite', identifiantEntite: '62000002', cis: '62000002',
+        resume: { codeStatut: '1', libelleStatut: 'Rupture de stock', cip13: null } }),
+      expect.objectContaining({ typeEntite: 'presentation', identifiantEntite: '3400922222222', cis: '63000003',
+        resume: expect.objectContaining({ cip13: '3400922222222', libelle: 'boîte 30 arrêtée remboursée' }) }),
+    ]));
+    db.close();
+  });
+
   it('pauses cleanly on low D1 write budget and resumes to completion', async () => {
     const db = createTestDb(sqlitePath);
     const p1 = await runSync({

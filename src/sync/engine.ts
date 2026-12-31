@@ -213,6 +213,8 @@ interface TableSyncPlan {
   readonly insertCols: readonly string[];
   readonly rows: TableRowDef[];
   readonly writeFactor: number;
+  /** Expressions SQL décrivant une ligne retirée, absente des nouveaux fichiers. */
+  readonly removedSql?: { readonly entityId: string; readonly summary: string };
 }
 
 /**
@@ -357,6 +359,10 @@ async function buildTablePlanAt(
         ],
         rows: ficheRows,
         writeFactor: 2,
+        removedSql: {
+          entityId: 'cis',
+          summary: "json_object('denomination', denomination, 'etatCommercialisation', etat_commercialisation)",
+        },
       };
     }
 
@@ -396,6 +402,10 @@ async function buildTablePlanAt(
         ],
         rows,
         writeFactor: 3,
+        removedSql: {
+          entityId: 'cip13',
+          summary: "json_object('cip13', cip13, 'libelle', libelle, 'prixPublicEuro', prix_public)",
+        },
       };
     }
 
@@ -495,6 +505,10 @@ async function buildTablePlanAt(
         insertCols: ['row_key', 'cis', 'cip13', 'portee', 'code_statut', 'libelle_statut', 'date_debut', 'date_maj', 'date_remise_dispo', 'url_ansm', 'orphan_cis'],
         rows,
         writeFactor: 2,
+        removedSql: {
+          entityId: 'COALESCE(cip13, cis)',
+          summary: "json_object('codeStatut', code_statut, 'libelleStatut', libelle_statut, 'cip13', cip13)",
+        },
       };
     }
 
@@ -1209,11 +1223,13 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       const changesToLog: ChangeEntry[] = [];
       const trackChanges = activeRev !== null && !['search_term', 'search_token', 'voie'].includes(plan.entityType);
       const hasCis = plan.insertCols.includes('cis');
-      const selectCols = [...new Set([...plan.pkCols, 'content_hash', 'valid_to_rev', ...(trackChanges && hasCis ? ['cis'] : [])])].join(', ');
+      const selectCols = [...new Set([...plan.pkCols, 'content_hash', 'valid_to_rev', ...(trackChanges && hasCis ? ['cis'] : [])])].join(', ') +
+        (trackChanges && plan.removedSql
+          ? `, ${plan.removedSql.entityId} AS _entity_id, ${plan.removedSql.summary} AS _summary` : '');
 
       // Lecture paginée par rowid pour ne jamais dépasser la taille de réponse HTTP D1
       // (notamment pour search_tokens ~220k lignes lors des révisions >= 2).
-      const activeMap = new Map<string, { hash: string; pkValues: SqlParam[]; closed: boolean; cis: string | null }>();
+      const activeMap = new Map<string, { hash: string; pkValues: SqlParam[]; closed: boolean; cis: string | null; entityId: string; summary: string }>();
       let lastRowId = 0;
       const PAGE_SIZE = 10_000;
       while (true) {
@@ -1229,6 +1245,7 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
           activeMap.set(pkVals.join('\x1f'), {
             hash: String(r.content_hash ?? ''), pkValues: pkVals,
             closed: r.valid_to_rev !== null, cis: r.cis == null ? null : String(r.cis),
+            entityId: String(r._entity_id ?? pkVals.join(':')), summary: String(r._summary ?? '{}'),
           });
           lastRowId = Number(r._rid ?? lastRowId);
         }
@@ -1265,11 +1282,11 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
           if (!target && trackChanges) {
             changesToLog.push({
               entityType: plan.entityType,
-              entityId: existing.pkValues.join(':'),
+              entityId: existing.entityId,
               cis: existing.cis,
               changeType: 'removed',
               dateOfficielle: null,
-              summary: {},
+              summary: JSON.parse(existing.summary) as Record<string, unknown>,
             });
           }
         }

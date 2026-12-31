@@ -14,7 +14,9 @@ async function load(page) {
   try {
     const {data, meta} = await request('/v1/changements?limit=20&page=' + page);
     element.innerHTML = data.map(item => {
-      const summary = item.resume?.message || `${entities[item.typeEntite] || item.typeEntite} · ${item.identifiantEntite}`;
+      const {message, libelleStatut, denomination, libelle} = item.resume || {};
+      const summary = message || [entities[item.typeEntite] || item.typeEntite,
+        libelleStatut || denomination || libelle, item.identifiantEntite].filter(Boolean).join(' · ');
       const label = item.cis ? `<a href="/?cis=${encodeURIComponent(item.cis)}#explorer">${esc(summary)}</a>` : esc(summary);
       return `<article>
         <div><strong>${label}</strong>
