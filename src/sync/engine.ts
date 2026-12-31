@@ -1208,32 +1208,37 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
     for (let tIdx = cursor.tableIndex; tIdx < TABLE_PLAN_COUNT; tIdx++) {
       const plan = await buildTablePlanAt(tIdx, loadSource, validCisSet, officialDateBySource);
       const selectCols = [...plan.pkCols, 'content_hash'].join(', ');
-      const existingRows = await options.db.query<Record<string, SqlParam>>(
-        `SELECT ${selectCols} FROM ${plan.table} WHERE valid_to_rev IS NULL AND valid_from_rev < ?`,
-        [targetRev]
-      );
-      const alreadyStaged = await options.db.query<Record<string, SqlParam>>(
-        `SELECT ${selectCols} FROM ${plan.table} WHERE valid_from_rev = ?`,
-        [targetRev]
-      );
 
+      // Lecture paginée par rowid pour ne jamais dépasser la taille de réponse HTTP D1
+      // (notamment pour search_tokens ~220k lignes lors des révisions >= 2).
       const activeMap = new Map<string, { hash: string; pkValues: SqlParam[] }>();
-      for (const r of existingRows) {
-        const pkVals = plan.pkCols.map((c) => r[c] ?? null);
-        activeMap.set(pkVals.join('\x1f'), { hash: String(r.content_hash ?? ''), pkValues: pkVals });
-      }
-      const stagedSet = new Set<string>();
-      for (const r of alreadyStaged) {
-        stagedSet.add(plan.pkCols.map((c) => r[c] ?? null).join('\x1f'));
+      let lastRowId = 0;
+      const PAGE_SIZE = 10_000;
+      while (true) {
+        const chunk = await options.db.query<Record<string, SqlParam>>(
+          `SELECT rowid AS _rid, ${selectCols} FROM ${plan.table}
+           WHERE valid_to_rev IS NULL AND valid_from_rev < ? AND rowid > ?
+           ORDER BY rowid ASC LIMIT ?`,
+          [targetRev, lastRowId, PAGE_SIZE]
+        );
+        if (chunk.length === 0) break;
+        for (const r of chunk) {
+          const pkVals = plan.pkCols.map((c) => r[c] ?? null);
+          activeMap.set(pkVals.join('\x1f'), { hash: String(r.content_hash ?? ''), pkValues: pkVals });
+          lastRowId = Number(r._rid ?? lastRowId);
+        }
+        if (chunk.length < PAGE_SIZE) break;
       }
 
+      // toInsert est 100 % déterministe vis-à-vis de snapshot + activeMap :
+      // on ne filtre pas les lignes déjà stagées, car cursor.rowOffset reprend
+      // exactement à l'indice suivant et INSERT OR IGNORE garantit l'idempotence.
       const targetMap = new Map<string, TableRowDef>();
       const toInsert: TableRowDef[] = [];
       for (const row of plan.rows) {
         targetMap.set(row.pkKey, row);
         const existing = activeMap.get(row.pkKey);
         if (existing && existing.hash === row.hash) continue;
-        if (stagedSet.has(row.pkKey)) continue;
         toInsert.push(row);
         if (activeRev !== null && plan.entityType !== 'search_term' && plan.entityType !== 'search_token' && plan.entityType !== 'voie') {
           changesToLog.push({
@@ -1269,9 +1274,10 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
       const startPhase = tIdx === cursor.tableIndex ? cursor.phase : 'close';
       const startOffset = tIdx === cursor.tableIndex ? cursor.rowOffset : 0;
 
+      // En phase 'close', activeMap ne contient déjà que les lignes non encore fermées
+      // (valid_to_rev IS NULL) : on repart donc toujours de 0 en cas de reprise.
       if (startPhase === 'close') {
-        let closeBatchCount = 0;
-        for (let off = startOffset; off < toClose.length; off += batchSize) {
+        for (let off = 0; off < toClose.length; off += batchSize) {
           const metricsNow = options.db.getMetrics();
           const estNext = Math.min(batchSize, toClose.length - off);
           const pausedReason = checkLimits({
@@ -1286,7 +1292,7 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
           if (pausedReason) {
             return await pauseAndSave({
               options, runId, day, jobId, targetRev, snapshot,
-              cursor: { tableIndex: tIdx, phase: 'close', rowOffset: off, filesChanged },
+              cursor: { tableIndex: tIdx, phase: 'close', rowOffset: 0, filesChanged },
               pausedReason, filesChecked, filesChanged, anomalies: validation.anomalies,
               nowIso: nowFn().toISOString(),
             });
@@ -1299,13 +1305,6 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
               params: [targetRev, ...pkVals],
             }))
           );
-          closeBatchCount++;
-          if (closeBatchCount % 20 === 0) {
-            await options.db.execute(
-              'UPDATE sync_progress SET cursor_json = ?, updated_at = ? WHERE job_id = ?',
-              [JSON.stringify({ tableIndex: tIdx, phase: 'close', rowOffset: off + slice.length, filesChanged }), nowFn().toISOString(), jobId]
-            );
-          }
         }
       }
 
@@ -1357,6 +1356,25 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
         'UPDATE sync_progress SET cursor_json = ?, updated_at = ? WHERE job_id = ?',
         [JSON.stringify(cursor), nowFn().toISOString(), jobId]
       );
+    }
+
+    // Si plus de la moitié du temps d'exécution a déjà été consommée sur la dernière table,
+    // on met en pause proprement pour laisser au run suivant un créneau complet pour les exports R2 + publication.
+    if (!options.skipExports && nowFn().getTime() - startMs > maxRunDurationMs / 2) {
+      return await pauseAndSave({
+        options,
+        runId,
+        day,
+        jobId,
+        targetRev,
+        snapshot,
+        cursor: { tableIndex: TABLE_PLAN_COUNT, phase: 'insert', rowOffset: 0, filesChanged },
+        pausedReason: 'paused_timeout',
+        filesChecked,
+        filesChanged,
+        anomalies: validation.anomalies,
+        nowIso: nowFn().toISOString(),
+      });
     }
 
     const publishIso = nowFn().toISOString();
@@ -1637,7 +1655,6 @@ export async function cleanupOldRevisions(params: {
 
   const hasBudget = (est: number) =>
     now.getTime() - startMs < maxRunDurationMs &&
-    Date.now() - startMs < maxRunDurationMs &&
     baseWritten + params.db.getMetrics().rowsWritten + est <= dailyWriteBudget;
 
   const ptrRows = await params.db.query<{ active_rev: number | null; previous_rev: number | null }>(

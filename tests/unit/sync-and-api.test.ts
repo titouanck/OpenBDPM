@@ -334,4 +334,42 @@ describe('End-to-end sync engine + Worker API', () => {
 
     db.close();
   });
+
+  it('resumes mid-table across multiple budget pauses without skipping any row', async () => {
+    const db = createTestDb(sqlitePath);
+    let dayNum = 1;
+    let status = 'paused_budget';
+    let guard = 0;
+
+    // Force des pauses en plein milieu de chaque table (batchSize = 1, budget très bas)
+    const baseMs = Date.UTC(2026, 11, 1, 12, 0, 0);
+    while (status !== 'completed' && guard < 100) {
+      guard++;
+      const currentDay = new Date(baseMs + dayNum * 86_400_000);
+      const res = await runSync({
+        mode: 'replay',
+        db,
+        storage,
+        localRawDir: rawDir,
+        allowSmallFixture: true,
+        batchSize: 1,
+        dailyWriteBudget: 6,
+        now: () => currentDay,
+      });
+      status = res.status;
+      if (status === 'paused_budget') dayNum++;
+    }
+
+    expect(status).toBe('completed');
+
+    // Aucune ligne ne doit avoir été sautée pendant les reprises en milieu de table
+    const fiches = await db.query<{ n: number }>('SELECT COUNT(*) AS n FROM medicament_fiches WHERE valid_from_rev = 1');
+    const pres = await db.query<{ n: number }>('SELECT COUNT(*) AS n FROM presentations WHERE valid_from_rev = 1');
+    const tokens = await db.query<{ n: number }>('SELECT COUNT(*) AS n FROM search_tokens WHERE valid_from_rev = 1');
+    expect(fiches[0]?.n).toBe(4);
+    expect(pres[0]?.n).toBe(3);
+    expect((tokens[0]?.n ?? 0)).toBeGreaterThanOrEqual(10);
+
+    db.close();
+  });
 });
