@@ -1,0 +1,8 @@
+# Memory (faits durables & pièges)
+
+- **Identifiants Cloudflare (non secrets)** : Account `cdf9db9a23b14b3dceb9142515e1d40e`, Zone `korch.app` `212a95cf9f0ed9087e4da2ced8bb85d6`, D1 `openbdpm` `c32b226f-fea5-4241-bf4b-1be272633b18` (WEUR), R2 `openbdpm-raw` (`https://cdf9db9a23b14b3dceb9142515e1d40e.r2.cloudflarestorage.com`).
+- **Scaleway** : Registry public `rg.fr-par.scw.cloud/openbdpm/sync:v1` (`fr-par`, `linux/amd64`), job `openbdpm-sync` (1 vCPU, 1024 MB, timeout 180s, cron `42 * * * *` UTC). Env vars : `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_D1_DATABASE_ID`, `CLOUDFLARE_D1_API_TOKEN`, `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`.
+- **D1 HTTP `/query`** : rejette les tableaux JSON (objet `{ sql, params }` unique) et limite à ~95 paramètres liés → batching multi-lignes dans `src/sync/d1-client.ts` ; lectures `existingRows` paginées par `rowid` (10 000/page) pour supporter `search_tokens` (~220k lignes).
+- **Reprise sur curseur (`src/sync/engine.ts`)** : ne jamais filtrer `alreadyStaged` tout en appliquant `cursor.rowOffset` (double décalage) ; `toInsert` est déterministe + `INSERT OR IGNORE`, et la phase `close` repart toujours à offset `0`.
+- **Anomalies réelles BDPM** : encodage mixte UTF-8 (`CIS_CIP`, `HAS_Liens`, `CIS_InfoImportantes`) vs Windows-1252 ; prix >= 1 000 € avec virgules (`1,466,29`) ; `CIS_COMPO` utilise `FT` au lieu de `ST` ; `CIS_CIP_Dispo_Spec` contient des doublons et des CIP vides (`portee: "cis"`) ; pas d’`ETag`/`Last-Modified` (détection par SHA-256).
+- **Mac local** : `colima` + `docker` installés via Homebrew pour builder en `linux/amd64` ; penser à `colima stop` après usage.
