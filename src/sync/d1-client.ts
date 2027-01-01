@@ -201,7 +201,7 @@ export class CloudflareD1HttpDb implements SyncDb {
     this.endpoint = `https://api.cloudflare.com/client/v4/accounts/${config.accountId}/d1/database/${config.databaseId}/query`;
     this.apiToken = config.apiToken;
     this.fetchFn = config.fetchImpl ?? fetch;
-    this.concurrency = Math.max(1, config.concurrency ?? 4);
+    this.concurrency = Math.max(1, config.concurrency ?? 8);
   }
 
   private async postQuery<T>(sql: string, params: readonly SqlParam[]): Promise<{

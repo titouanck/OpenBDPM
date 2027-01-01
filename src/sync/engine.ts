@@ -1293,7 +1293,7 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
     for (let tIdx = cursor.tableIndex; tIdx < TABLE_PLAN_COUNT; tIdx++) {
       const plan = await buildTablePlanAt(tIdx, loadSource, validCisSet, officialDateBySource);
       const changesToLog: ChangeEntry[] = [];
-      const trackChanges = activeRev !== null && !['search_term', 'search_token', 'voie', 'avis_has_level'].includes(plan.entityType);
+      const trackChanges = activeRev !== null && filesChanged > 0 && !['search_term', 'search_token', 'voie', 'avis_has_level'].includes(plan.entityType);
       const hasCis = plan.insertCols.includes('cis');
       const selectCols = [...new Set([...plan.pkCols, 'content_hash', 'valid_to_rev', ...(trackChanges && hasCis ? ['cis'] : [])])].join(', ') +
         (trackChanges && plan.removedSql
@@ -1392,12 +1392,21 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
           }
 
           const slice = toClose.slice(off, off + batchSize);
-          await options.db.batch(
-            slice.map((pkVals) => ({
-              sql: `UPDATE ${plan.table} SET valid_to_rev = ? WHERE ${wherePk} AND valid_to_rev IS NULL AND valid_from_rev < ?`,
-              params: [targetRev, ...pkVals, targetRev],
-            }))
-          );
+          if (plan.pkCols.length === 1) {
+            const pkCol = plan.pkCols[0]!;
+            const keys = slice.map((pkVals) => pkVals[0]);
+            await options.db.execute(
+              `UPDATE ${plan.table} SET valid_to_rev = ? WHERE ${pkCol} IN (SELECT value FROM json_each(?)) AND valid_to_rev IS NULL AND valid_from_rev < ?`,
+              [targetRev, JSON.stringify(keys), targetRev]
+            );
+          } else {
+            await options.db.batch(
+              slice.map((pkVals) => ({
+                sql: `UPDATE ${plan.table} SET valid_to_rev = ? WHERE ${wherePk} AND valid_to_rev IS NULL AND valid_from_rev < ?`,
+                params: [targetRev, ...pkVals, targetRev],
+              }))
+            );
+          }
         }
       }
 
