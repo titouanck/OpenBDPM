@@ -7,4 +7,4 @@
 - **Fiches par lot (`db.batch`)** : `getFullMedicamentFiche` regroupe les 5 requêtes D1 en 1 aller-retour (66 ms en MISS sur prod).
 - **Synchro Scaleway `sync:v1.1.1`** : `close` par lot `json_each`, concurrence D1 HTTP = 8, zéro faux changement si `filesChanged === 0`. Secrets `CLOUDFLARE_D1_API_TOKEN` et `R2_SECRET_ACCESS_KEY` dans Scaleway Secret Manager (`version: latest`).
 - **Alertes Cloudflare** : 3 politiques `billing_budget_alert` actives sur `chevrier.titouan@gmail.com`. Règle WAF existante sur `korch.app` non modifiée.
-- **Note** : `.ai/archives/` et `releases/` non suivis, intacts. Plafond `D1_DAILY_WRITE_BUDGET=1000000` inchangé (à revoir avant retour au plan Free ~30/01/2027).
+- **Note** : `.ai/archives/` et `releases/` non suivis, intacts. Plafond `D1_DAILY_WRITE_BUDGET=1000000` inchangé (à revoir avant retour au plan Free ~30/01/2027). Logo : tuile « cube » reprise de korch.app (`public/assets/logo.svg` en fond de `.brand-mark`, `favicon.png` 96×96), préparée sur `claude/project-thread-hvrbt9`, en attente d’accord pour `main` et le déploiement.

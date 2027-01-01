@@ -109,9 +109,7 @@ svg.glyph { width: 18px; height: 18px; flex: none; vertical-align: middle }
   flex: none;
   width: 39px;
   height: 39px;
-  background: var(--blue);
-  -webkit-mask: url(logo.svg) center / contain no-repeat;
-  mask: url(logo.svg) center / contain no-repeat;
+  background: url(logo.svg) center / contain no-repeat;
 }
 #navigation { display: flex; align-self: stretch; gap: clamp(18px, 2.5vw, 34px) }
 #navigation a, .spec, #health {
