@@ -275,6 +275,15 @@ export const qualiteResponseSchema = z.object({
       })
     ),
     volumetrie: z.record(z.string(), z.number().int()).nullable(),
+    fiabiliteSynchro30j: z
+      .object({
+        fenetreJours: z.number().int(),
+        cyclesReussis: z.number().int(),
+        cyclesEchoues: z.number().int(),
+        cyclesEnPause: z.number().int(),
+        tauxReussitePct: z.number().nullable(),
+      })
+      .optional(),
   }),
   meta: apiMetaSchema,
 });

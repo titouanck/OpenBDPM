@@ -220,7 +220,7 @@ describe('D1 cost hardening (V1.1)', () => {
     });
     expect(k1.url).toBe(k2.url);
     expect(k1.url).toContain('_rev=2');
-    expect(k1.url).toContain('_v=4');
+    expect(k1.url).toContain('_v=5');
   });
 
   it('applies differentiated minute and daily rate limits with proper headers', async () => {
@@ -414,6 +414,9 @@ describe('D1 cost hardening (V1.1)', () => {
     expect(codes.has('DUPLICATE_LINES')).toBe(true);
     expect(codes.has('EMPTY_LINES')).toBe(true);
     expect(codes.has('ORPHAN_HAS_DOSSIERS')).toBe(true);
+    expect(parsed.data.fiabiliteSynchro30j?.fenetreJours).toBe(30);
+    expect(parsed.data.fiabiliteSynchro30j?.tauxReussitePct).toBe(100);
+    expect(parsed.data.fiabiliteSynchro30j?.cyclesReussis).toBeGreaterThanOrEqual(1);
 
     const oa = await (await app.request('/openapi.json', {}, env)).json() as { paths: Record<string, unknown> };
     expect(Object.keys(oa.paths)).toContain('/v1/qualite');

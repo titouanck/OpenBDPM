@@ -256,7 +256,47 @@ export function computeServiceStatus(ctx: ActiveContext, nowMs: number = Date.no
   };
 }
 
-export function buildQualiteReport(ctx: ActiveContext) {
+export interface SyncReliability30d {
+  fenetreJours: number;
+  cyclesReussis: number;
+  cyclesEchoues: number;
+  cyclesEnPause: number;
+  tauxReussitePct: number | null;
+}
+
+export async function loadSyncReliability30d(db: D1Database, nowMs: number = Date.now()): Promise<SyncReliability30d> {
+  const sinceIso = new Date(nowMs - 30 * 86_400_000).toISOString();
+  const { results } = await db
+    .prepare(
+      `SELECT status, COUNT(*) AS n
+       FROM sync_runs
+       WHERE started_at >= ?
+       GROUP BY status`
+    )
+    .bind(sinceIso)
+    .all<{ status: string; n: number }>();
+
+  let cyclesReussis = 0;
+  let cyclesEchoues = 0;
+  let cyclesEnPause = 0;
+  for (const row of results) {
+    const count = Number(row.n ?? 0);
+    if (row.status === 'completed' || row.status === 'no_change') cyclesReussis += count;
+    else if (row.status === 'failed') cyclesEchoues += count;
+    else if (row.status === 'paused_budget' || row.status === 'paused_timeout') cyclesEnPause += count;
+  }
+  const total = cyclesReussis + cyclesEchoues;
+  const tauxReussitePct = total > 0 ? Math.round((cyclesReussis / total) * 10000) / 100 : null;
+  return {
+    fenetreJours: 30,
+    cyclesReussis,
+    cyclesEchoues,
+    cyclesEnPause,
+    tauxReussitePct,
+  };
+}
+
+export function buildQualiteReport(ctx: ActiveContext, fiabiliteSynchro30j?: SyncReliability30d) {
   type RawSource = {
     sourceId?: string;
     filename?: string;
@@ -341,6 +381,7 @@ export function buildQualiteReport(ctx: ActiveContext) {
     fichiers,
     anomalies,
     volumetrie: ctx.counts,
+    ...(fiabiliteSynchro30j ? { fiabiliteSynchro30j } : {}),
   };
 }
 
@@ -828,24 +869,60 @@ async function selectGeneriques(db: D1Database, rev: number, ids: string[]) {
 }
 
 export async function getFullMedicamentFiche(db: D1Database, rev: number, cis: string) {
-  const row = await db
-    .prepare(
-      `SELECT detail_json FROM medicament_fiches
-       WHERE cis = ? AND ${ACTIVE_PREDICATE}
-       LIMIT 1`
-    )
-    .bind(cis, rev, rev)
-    .first<{ detail_json: string }>();
+  const [ficheRes, presRes, avisRes, dispoRes, infoRes] = await db.batch<Record<string, unknown>>([
+    db
+      .prepare(
+        `SELECT detail_json FROM medicament_fiches
+         WHERE cis = ? AND ${ACTIVE_PREDICATE}
+         LIMIT 1`
+      )
+      .bind(cis, rev, rev),
+    db
+      .prepare(
+        `SELECT cip13, cip7, cis, libelle, statut_administratif, etat_commercialisation,
+                date_declaration, agrement_collectivites, taux_remboursement_raw,
+                taux_remboursement_json, prix_ht, prix_public, honoraires,
+                indications_remboursement, orphan_cis
+         FROM presentations
+         WHERE cis = ? AND ${ACTIVE_PREDICATE}
+         ORDER BY cip13 ASC`
+      )
+      .bind(cis, rev, rev),
+    db
+      .prepare(
+        `SELECT cis, code_dossier_has, smr_json, asmr_json, liens_ct_json, last_date_avis, orphan_cis
+         FROM avis_has
+         WHERE cis = ? AND ${ACTIVE_PREDICATE}
+         ORDER BY last_date_avis DESC, code_dossier_has ASC`
+      )
+      .bind(cis, rev, rev),
+    db
+      .prepare(
+        `SELECT cis, cip13, portee, code_statut, libelle_statut, date_debut,
+                date_maj, date_remise_dispo, url_ansm, orphan_cis
+         FROM disponibilites
+         WHERE cis = ? AND ${ACTIVE_PREDICATE}
+         ORDER BY date_maj DESC, code_statut ASC, row_key ASC`
+      )
+      .bind(cis, rev, rev),
+    db
+      .prepare(
+        `SELECT cis, date_debut, date_fin, texte_brut, liens_json, orphan_cis
+         FROM infos_importantes
+         WHERE cis = ? AND ${ACTIVE_PREDICATE}
+         ORDER BY date_debut DESC, row_key ASC`
+      )
+      .bind(cis, rev, rev),
+  ]);
 
+  const row = ficheRes?.results[0] as { detail_json: string } | undefined;
   if (!row) return null;
   const base = JSON.parse(row.detail_json) as MedicamentDetail;
 
-  const [presentations, avisHas, disponibilites, informationsImportantes] = await Promise.all([
-    getPresentationsByCis(db, rev, cis),
-    getAvisHasByCis(db, rev, cis),
-    getDisponibilitesByCis(db, rev, cis),
-    getInfosByCis(db, rev, cis),
-  ]);
+  const presentations = (presRes?.results ?? []).map(mapPresentationRow);
+  const avisHas = (avisRes?.results ?? []).map(mapAvisHasRow);
+  const disponibilites = (dispoRes?.results ?? []).map(mapDispoRow);
+  const informationsImportantes = (infoRes?.results ?? []).map(mapInfoRow);
 
   let membresGroupeGenerique: unknown[] = [];
   if (base.groupeGenerique) {

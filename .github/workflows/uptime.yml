@@ -1,0 +1,49 @@
+name: Uptime /v1/status
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check-status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Vérifier https://openbdpm.korch.app/v1/status
+        run: |
+          node -e '
+          const url = "https://openbdpm.korch.app/v1/status";
+          const start = Date.now();
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 15000);
+          (async () => {
+            try {
+              const res = await fetch(url, { signal: controller.signal });
+              const latencyMs = Date.now() - start;
+              const body = await res.json().catch(() => null);
+              const d = body?.data ?? {};
+              console.log(JSON.stringify({
+                status: res.status,
+                etat: d.etat ?? null,
+                versionActive: d.versionActive ?? null,
+                retardSecondes: d.retardSecondes ?? null,
+                protectionActive: d.protectionActive ?? false,
+                latencyMs,
+              }));
+              if (res.status !== 200 || d.etat !== "ok") {
+                process.exit(1);
+              }
+            } catch (err) {
+              console.error(JSON.stringify({
+                error: err instanceof Error ? err.message : String(err),
+                latencyMs: Date.now() - start,
+              }));
+              process.exit(1);
+            } finally {
+              clearTimeout(timer);
+            }
+          })();
+          '

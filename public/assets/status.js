@@ -39,14 +39,22 @@ async function renderQualite() {
     const { data } = await request('/v1/qualite');
     const r = data?.resume ?? {};
     const v = data?.volumetrie ?? {};
+    const f = data?.fiabiliteSynchro30j ?? null;
     const fmt = (n) => Number(n ?? 0).toLocaleString('fr-FR');
+    const reliabilityValue =
+      f && typeof f.tauxReussitePct === 'number'
+        ? `${f.tauxReussitePct.toLocaleString('fr-FR')} %`
+        : 'N/A';
+    const reliabilitySub = f
+      ? `${fmt(f.cyclesReussis)} / ${fmt(f.cyclesReussis + f.cyclesEchoues)} cycles réussis`
+      : 'Historique indisponible';
     const cards = [
-      ['Spécialités', fmt(v.specialites), 'CIS actifs'],
-      ['Présentations', fmt(v.presentations), 'CIP commerciales'],
+      ['Spécialités', fmt(v.specialites), `${fmt(v.presentations)} présentations`],
       ['Lignes publiées', fmt(r.lignesPubliees), `sur ${fmt(r.lignesLues)} lues`],
       ['Doublons dédupliqués', fmt(r.doublonsDedupliques), r.lignesVides ? `${fmt(r.lignesVides)} lignes vides ignorées` : 'Aucune ligne vide'],
       ['Lignes rejetées', fmt(r.lignesRejetees), data.statutValidation === 'ok' ? 'Validation OK' : 'À vérifier'],
       ['Exceptions BDPM', fmt(r.anomaliesDocumentees), r.avertissements ? `${fmt(r.avertissements)} avertissement(s)` : 'Documentées'],
+      ['Fiabilité synchro (30 j)', reliabilityValue, reliabilitySub],
     ];
     metricsEl.innerHTML = cards.map(([label, value, sub]) =>
       `<div><dt>${esc(label)}</dt><dd>${esc(value)}<small>${esc(sub)}</small></dd></div>`

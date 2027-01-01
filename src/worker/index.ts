@@ -31,6 +31,7 @@ import {
   getFullMedicamentFiche,
   loadActiveContext,
   loadCachedActiveContext,
+  loadSyncReliability30d,
   mapDispoRow,
   mapInfoRow,
   mapPresentationRow,
@@ -211,7 +212,7 @@ export function buildCanonicalCacheKey(
     .sort(([a], [b]) => a.localeCompare(b));
   const sorted = new URLSearchParams(entries);
   sorted.set('_rev', String(rev));
-  sorted.set('_v', '4');
+  sorted.set('_v', '5');
   u.search = sorted.toString();
   return new Request(u.toString(), { method: 'GET' });
 }
@@ -389,8 +390,9 @@ app.get('/v1/qualite', async (c) => {
   if ('error' in active) return c.json(active.error.body, active.error.status);
 
   return withEdgeCache(c, active.ctx, active.rev, {}, { protectedWhenDegraded: false }, async () => {
+    const fiabilite = await loadSyncReliability30d(c.env.DB);
     return c.json({
-      data: buildQualiteReport(active.ctx),
+      data: buildQualiteReport(active.ctx, fiabilite),
       meta: buildMeta(active.ctx),
     });
   });

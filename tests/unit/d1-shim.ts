@@ -47,8 +47,12 @@ export function wrapSqliteAsD1(sqlitePath: string): D1Database {
     prepare(sql: string) {
       return makeStmt(sql);
     },
-    async batch() {
-      return [];
+    async batch<T = Record<string, unknown>>(statements: D1PreparedStatement[]) {
+      const results = [];
+      for (const stmt of statements) {
+        results.push(await stmt.all<T>());
+      }
+      return results;
     },
     async exec(sql: string) {
       raw.exec(sql);
