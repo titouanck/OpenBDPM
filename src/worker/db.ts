@@ -296,7 +296,69 @@ export async function loadSyncReliability30d(db: D1Database, nowMs: number = Dat
   };
 }
 
-export function buildQualiteReport(ctx: ActiveContext, fiabiliteSynchro30j?: SyncReliability30d) {
+export interface UptimeStats30d {
+  fenetreJours: number;
+  controlesTotal: number;
+  controlesReussis: number;
+  disponibilitePct: number | null;
+  latenceMoyenneMs: number | null;
+  dernierControle: string | null;
+}
+
+export async function loadUptimeStats30d(db: D1Database, nowMs: number = Date.now()): Promise<UptimeStats30d> {
+  const sinceIso = new Date(nowMs - 30 * 86_400_000).toISOString();
+  try {
+    const row = await db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN ok = 1 THEN 1 ELSE 0 END) AS ok_count,
+                AVG(latency_ms) AS avg_latency_ms,
+                MAX(checked_at) AS last_checked_at
+         FROM uptime_checks
+         WHERE checked_at >= ?`
+      )
+      .bind(sinceIso)
+      .first<{
+        total: number | null;
+        ok_count: number | null;
+        avg_latency_ms: number | null;
+        last_checked_at: string | null;
+      }>();
+
+    const controlesTotal = Number(row?.total ?? 0);
+    const controlesReussis = Number(row?.ok_count ?? 0);
+    const disponibilitePct =
+      controlesTotal > 0 ? Math.round((controlesReussis / controlesTotal) * 10000) / 100 : null;
+    const latenceMoyenneMs =
+      controlesTotal > 0 && row?.avg_latency_ms !== null && row?.avg_latency_ms !== undefined
+        ? Math.round(Number(row.avg_latency_ms))
+        : null;
+
+    return {
+      fenetreJours: 30,
+      controlesTotal,
+      controlesReussis,
+      disponibilitePct,
+      latenceMoyenneMs,
+      dernierControle: row?.last_checked_at ?? null,
+    };
+  } catch {
+    return {
+      fenetreJours: 30,
+      controlesTotal: 0,
+      controlesReussis: 0,
+      disponibilitePct: null,
+      latenceMoyenneMs: null,
+      dernierControle: null,
+    };
+  }
+}
+
+export function buildQualiteReport(
+  ctx: ActiveContext,
+  fiabiliteSynchro30j?: SyncReliability30d,
+  disponibilite30j?: UptimeStats30d
+) {
   type RawSource = {
     sourceId?: string;
     filename?: string;
@@ -382,6 +444,7 @@ export function buildQualiteReport(ctx: ActiveContext, fiabiliteSynchro30j?: Syn
     anomalies,
     volumetrie: ctx.counts,
     ...(fiabiliteSynchro30j ? { fiabiliteSynchro30j } : {}),
+    ...(disponibilite30j ? { disponibilite30j } : {}),
   };
 }
 

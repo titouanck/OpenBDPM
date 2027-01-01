@@ -220,7 +220,7 @@ describe('D1 cost hardening (V1.1)', () => {
     });
     expect(k1.url).toBe(k2.url);
     expect(k1.url).toContain('_rev=2');
-    expect(k1.url).toContain('_v=5');
+    expect(k1.url).toContain('_v=6');
   });
 
   it('applies differentiated minute and daily rate limits with proper headers', async () => {
@@ -396,6 +396,11 @@ describe('D1 cost hardening (V1.1)', () => {
     const db = createTestDb(sqlitePath);
     await runSync({ mode: 'replay', db, storage, localRawDir: rawDir, allowSmallFixture: true });
     await setServiceGuard(db, { mode: 'degraded_readonly', reason: 'Test protection' });
+    const nowIso = new Date().toISOString();
+    await db.execute(
+      `INSERT INTO uptime_checks (checked_at, ok, http_status, api_state, latency_ms, error_message) VALUES (?, 1, 200, 'ok', 60, NULL), (?, 1, 200, 'ok', 80, NULL)`,
+      [nowIso, nowIso]
+    );
     db.close();
 
     const env = makeWorkerEnv(sqlitePath, storage, {
@@ -417,6 +422,10 @@ describe('D1 cost hardening (V1.1)', () => {
     expect(parsed.data.fiabiliteSynchro30j?.fenetreJours).toBe(30);
     expect(parsed.data.fiabiliteSynchro30j?.tauxReussitePct).toBe(100);
     expect(parsed.data.fiabiliteSynchro30j?.cyclesReussis).toBeGreaterThanOrEqual(1);
+    expect(parsed.data.disponibilite30j?.fenetreJours).toBe(30);
+    expect(parsed.data.disponibilite30j?.controlesTotal).toBe(2);
+    expect(parsed.data.disponibilite30j?.disponibilitePct).toBe(100);
+    expect(parsed.data.disponibilite30j?.latenceMoyenneMs).toBe(70);
 
     const oa = await (await app.request('/openapi.json', {}, env)).json() as { paths: Record<string, unknown> };
     expect(Object.keys(oa.paths)).toContain('/v1/qualite');

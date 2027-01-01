@@ -1,10 +1,10 @@
 # OpenBDPM — passation du 01/01/2027 (en production)
-- **En ligne** `https://openbdpm.korch.app` — Worker `7d35e004-dcb5-470d-b5cc-a551f7d64f3c`, D1 **rév. 4** (`parser_version: 1.1.0`, `previous_rev: 3`). Poussé sur `origin/main` (dépôt public).
-- **Fiches par lot (`db.batch`)** : `getFullMedicamentFiche` regroupe les 5 requêtes D1 (fiche + présentations + HAS + dispo + infos) en 1 seul aller-retour (66 ms en MISS sur prod).
-- **Fiabilité synchro 30 j & `/v1/qualite`** : `fiabiliteSynchro30j` agrège `sync_runs` (29 réussis, 0 échec, 11 pauses, **100 %**) et s’affiche dans les 6 cartes (3×2) de `/status/`. Clé de cache canonique incrémentée à `_v=5`.
-- **Monitoring uptime externe** : workflow GitHub Actions `.github/workflows/uptime.yml` (`*/5 * * * *`, `permissions: {}`, aucun commit) vérifie HTTP 200 et `data.etat === 'ok'` sur `/v1/status`.
-- **Migration D1 `0003_cost_hardening.sql`** appliquée (786 ms) : `pres_flags`, 9 index ciblés, `avis_has_levels` PK, singleton `service_guard` (`normal`).
-- **Synchro Scaleway `sync:v1.1.1`** : `close` par lot `json_each`, concurrence D1 HTTP = 8, zéro faux événement dans `changes` si `filesChanged === 0`. Secrets `CLOUDFLARE_D1_API_TOKEN` et `R2_SECRET_ACCESS_KEY` dans Scaleway Secret Manager (`version: latest`).
-- **Gains actifs** : 0 ligne D1 lue sur `/v1/substances`, `/v1/generiques`, `/v1/disponibilites`, `/v1/ruptures` ; `caches.default` canonique ; `activeContext` en RAM 30 s ; ETag 304 sur `/v1/export` ; rate-limit min+jour différencié.
-- **Alertes Cloudflare** : 3 politiques `billing_budget_alert` actives sur `chevrier.titouan@gmail.com` (`0.01–0.10 $` et `10–100 $`). Règle WAF existante sur `korch.app` non modifiée.
-- **Note** : `.ai/archives/` et `releases/` non suivis, intacts. Plafond `D1_DAILY_WRITE_BUDGET=1000000` inchangé sur Scaleway (à revoir avant retour au plan Free ~30/01/2027).
+- **En ligne** `https://openbdpm.korch.app` — Worker `85c1ad34-d911-4e6d-8352-4e9a3a13a546`, D1 **rév. 4** (`parser_version: 1.1.0`, `previous_rev: 3`). Poussé sur `origin/main` (dépôt public).
+- **Monitoring externe Scaleway (0 €)** : Function privée `openbdpm-monitoring/uptime-check` (`fr-par`, Node 24, `de2c12ce-7303-484d-a2c9-c9128711c52b`), cron `*/5 * * * *` (`080eb8f0-8202-45a9-88ff-4ed746147c94`). Workflow GitHub Actions supprimé.
+- **Alertes e-mail** : Mailjet (`noreply@korch.app` → `alerts@korch.app`, règle Cloudflare Email Routing `9bef95b3…` vers `chevrier.titouan@gmail.com`). Alerte après 2 échecs consécutifs + e-mail `[RÉTABLI]`, fallback si D1 injoignable (cooldown 30 min). Test d’envoi OK.
+- **Migration D1 `0004_uptime_checks.sql`** appliquée (2,27 ms) : tables `uptime_checks` (rétention 35 j) et `uptime_alert_state`.
+- **Qualité & page `/status/`** : `GET /v1/qualite` expose `disponibilite30j` et `fiabiliteSynchro30j` (cache canonique `_v=6`), affichés sur les 6 cartes (3×2) de `/status/`.
+- **Fiches par lot (`db.batch`)** : `getFullMedicamentFiche` regroupe les 5 requêtes D1 en 1 aller-retour (66 ms en MISS sur prod).
+- **Synchro Scaleway `sync:v1.1.1`** : `close` par lot `json_each`, concurrence D1 HTTP = 8, zéro faux changement si `filesChanged === 0`. Secrets `CLOUDFLARE_D1_API_TOKEN` et `R2_SECRET_ACCESS_KEY` dans Scaleway Secret Manager (`version: latest`).
+- **Alertes Cloudflare** : 3 politiques `billing_budget_alert` actives sur `chevrier.titouan@gmail.com`. Règle WAF existante sur `korch.app` non modifiée.
+- **Note** : `.ai/archives/` et `releases/` non suivis, intacts. Plafond `D1_DAILY_WRITE_BUDGET=1000000` inchangé (à revoir avant retour au plan Free ~30/01/2027).

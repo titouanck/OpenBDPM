@@ -284,6 +284,16 @@ export const qualiteResponseSchema = z.object({
         tauxReussitePct: z.number().nullable(),
       })
       .optional(),
+    disponibilite30j: z
+      .object({
+        fenetreJours: z.number().int(),
+        controlesTotal: z.number().int(),
+        controlesReussis: z.number().int(),
+        disponibilitePct: z.number().nullable(),
+        latenceMoyenneMs: z.number().int().nullable(),
+        dernierControle: z.string().nullable(),
+      })
+      .optional(),
   }),
   meta: apiMetaSchema,
 });

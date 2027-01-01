@@ -40,7 +40,16 @@ async function renderQualite() {
     const r = data?.resume ?? {};
     const v = data?.volumetrie ?? {};
     const f = data?.fiabiliteSynchro30j ?? null;
+    const u = data?.disponibilite30j ?? null;
     const fmt = (n) => Number(n ?? 0).toLocaleString('fr-FR');
+    const uptimeValue =
+      u && typeof u.disponibilitePct === 'number'
+        ? `${u.disponibilitePct.toLocaleString('fr-FR')} %`
+        : 'En collecte';
+    const uptimeSub =
+      u && u.controlesTotal > 0
+        ? `${fmt(u.latenceMoyenneMs)} ms moy. · ${fmt(u.controlesTotal)} contrôle(s)`
+        : 'Premier contrôle imminent';
     const reliabilityValue =
       f && typeof f.tauxReussitePct === 'number'
         ? `${f.tauxReussitePct.toLocaleString('fr-FR')} %`
@@ -49,12 +58,12 @@ async function renderQualite() {
       ? `${fmt(f.cyclesReussis)} / ${fmt(f.cyclesReussis + f.cyclesEchoues)} cycles réussis`
       : 'Historique indisponible';
     const cards = [
+      ['Disponibilité (30 j)', uptimeValue, uptimeSub],
+      ['Fiabilité synchro (30 j)', reliabilityValue, reliabilitySub],
       ['Spécialités', fmt(v.specialites), `${fmt(v.presentations)} présentations`],
       ['Lignes publiées', fmt(r.lignesPubliees), `sur ${fmt(r.lignesLues)} lues`],
       ['Doublons dédupliqués', fmt(r.doublonsDedupliques), r.lignesVides ? `${fmt(r.lignesVides)} lignes vides ignorées` : 'Aucune ligne vide'],
-      ['Lignes rejetées', fmt(r.lignesRejetees), data.statutValidation === 'ok' ? 'Validation OK' : 'À vérifier'],
-      ['Exceptions BDPM', fmt(r.anomaliesDocumentees), r.avertissements ? `${fmt(r.avertissements)} avertissement(s)` : 'Documentées'],
-      ['Fiabilité synchro (30 j)', reliabilityValue, reliabilitySub],
+      ['Lignes rejetées', fmt(r.lignesRejetees), r.avertissements ? `${fmt(r.avertissements)} avertissement(s)` : `${fmt(r.anomaliesDocumentees)} exceptions BDPM`],
     ];
     metricsEl.innerHTML = cards.map(([label, value, sub]) =>
       `<div><dt>${esc(label)}</dt><dd>${esc(value)}<small>${esc(sub)}</small></dd></div>`
