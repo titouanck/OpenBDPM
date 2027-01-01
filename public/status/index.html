@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Statut de l’API et sources — OpenBDPM</title>
-  <meta name="description" content="Vérifiez l’état du service, les derniers contrôles et les dates officielles des onze fichiers de la BDPM.">
+  <meta name="description" content="Vérifiez l’état du service, la qualité des données, les derniers contrôles et les dates officielles des onze fichiers de la BDPM.">
   <link rel="icon" href="/assets/favicon.png" sizes="96x96">
   <link rel="icon" href="/assets/logo.svg" type="image/svg+xml">
   <link rel="preload" href="/assets/geist.woff2" as="font" type="font/woff2" crossorigin>
@@ -48,6 +48,14 @@
           <button id="refresh"><i data-icon="refresh"></i>Actualiser</button>
         </div>
         <dl id="metrics"></dl>
+      </section>
+      <section class="section">
+        <div class="row"><h2>Qualité des données</h2><a href="/v1/qualite">Rapport JSON <i data-icon="external"></i></a></div>
+        <p>Bilan de validation automatique calculé avant chaque publication et exposé en direct par <code>/v1/qualite</code>.</p>
+        <div class="panel">
+          <dl class="metrics-grid" id="quality-metrics"></dl>
+          <div class="quality-anomalies" id="quality-anomalies" aria-live="polite">Chargement…</div>
+        </div>
       </section>
       <section class="section">
         <div class="row"><h2>Fichiers sources</h2><a href="/v1/sources">Métadonnées JSON <i data-icon="external"></i></a></div>

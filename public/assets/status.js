@@ -25,8 +25,57 @@ async function renderStatus(status) {
     ['Résultat', attempts[data.statutDerniereTentative] || 'Inconnu'],
     ['Cycles manqués estimés', data.cyclesManquesEstimes ?? 'Inconnu'],
   ];
+  if (data.protectionActive === true) {
+    metrics.push(['Mode protection', 'Actif (listes dynamiques en pause)']);
+  }
   $('#metrics').innerHTML = metrics.map(([label,value]) =>
     `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`).join('');
+}
+
+async function renderQualite() {
+  const metricsEl = $('#quality-metrics');
+  const anomaliesEl = $('#quality-anomalies');
+  try {
+    const { data } = await request('/v1/qualite');
+    const r = data?.resume ?? {};
+    const v = data?.volumetrie ?? {};
+    const fmt = (n) => Number(n ?? 0).toLocaleString('fr-FR');
+    const cards = [
+      ['Spécialités', fmt(v.specialites), 'CIS actifs'],
+      ['Présentations', fmt(v.presentations), 'CIP commerciales'],
+      ['Lignes publiées', fmt(r.lignesPubliees), `sur ${fmt(r.lignesLues)} lues`],
+      ['Doublons dédupliqués', fmt(r.doublonsDedupliques), r.lignesVides ? `${fmt(r.lignesVides)} lignes vides ignorées` : 'Aucune ligne vide'],
+      ['Lignes rejetées', fmt(r.lignesRejetees), data.statutValidation === 'ok' ? 'Validation OK' : 'À vérifier'],
+      ['Exceptions BDPM', fmt(r.anomaliesDocumentees), r.avertissements ? `${fmt(r.avertissements)} avertissement(s)` : 'Documentées'],
+    ];
+    metricsEl.innerHTML = cards.map(([label, value, sub]) =>
+      `<div><dt>${esc(label)}</dt><dd>${esc(value)}<small>${esc(sub)}</small></dd></div>`
+    ).join('');
+
+    const anomalies = Array.isArray(data?.anomalies) ? data.anomalies : [];
+    if (!anomalies.length) {
+      anomaliesEl.textContent = 'Aucune anomalie signalée sur cette révision.';
+      return;
+    }
+    const items = anomalies.map((a) => {
+      const isWarn = a.severite === 'warning' || a.severite === 'blocking';
+      const badgeLabel = isWarn ? 'Avertissement' : 'Documentée';
+      const sourceLabel = sourceNames[a.sourceId] || a.sourceId;
+      const countTxt = typeof a.compteur === 'number' ? ` (${fmt(a.compteur)})` : '';
+      return `<div class="quality-item">
+        <span class="badge${isWarn ? ' warning' : ''}">${badgeLabel}</span>
+        <strong>${esc(sourceLabel)}${esc(countTxt)}</strong>
+        <span class="msg">${esc(a.message)}</span>
+      </div>`;
+    }).join('');
+    anomaliesEl.innerHTML = `<details open>
+      <summary>Exceptions connues de la source officielle (${fmt(anomalies.length)})</summary>
+      <div class="quality-list">${items}</div>
+    </details>`;
+  } catch {
+    metricsEl.replaceChildren();
+    anomaliesEl.textContent = 'Rapport de qualité indisponible. Utilisez le bouton Actualiser pour réessayer.';
+  }
 }
 
 async function renderSources() {
@@ -48,8 +97,9 @@ async function renderSources() {
 async function refresh(status) {
   $('#refresh').disabled = true;
   $('#metrics').replaceChildren();
+  $('#quality-metrics').replaceChildren();
   $('#state').textContent = 'Vérification en cours…';
-  await Promise.all([renderStatus(status), renderSources()]);
+  await Promise.all([renderStatus(status), renderQualite(), renderSources()]);
   $('#refresh').disabled = false;
 }
 $('#refresh').onclick = () => refresh(checkStatus());
