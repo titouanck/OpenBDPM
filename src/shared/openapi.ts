@@ -23,7 +23,7 @@ function standardErrorResponses() {
       content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } },
     },
     '503': {
-      description: 'Aucune révision valide publiée pour le moment.',
+      description: 'Aucune révision valide publiée pour le moment, ou mode protection temporaire actif sur les recherches dynamiques.',
       content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } },
     },
   };
@@ -83,9 +83,9 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
           description:
             'Recherche par nom, substance, CIS, CIP7 ou CIP13 (tolérance aux fautes légères sur texte, jamais sur identifiant). Maximum 12 termes pour `search` et `substance` réunis. Les filtres `remboursement` et `commercialisation` doivent être satisfaits par la **même présentation**. `1 g` et `1000 mg` ne sont rapprochés que lorsque dimension et référence sont compatibles (jamais concentration vs quantité).',
           parameters: [
-            { name: 'search', in: 'query', schema: { type: 'string', maxLength: 120 }, description: 'Texte ou code exact (ex. `doliprane`, `paracetamol 1 g`, `60234100`).', example: 'doliprane' },
+            { name: 'search', in: 'query', schema: { type: 'string', minLength: 2, maxLength: 120 }, description: 'Texte (min. 2 caractères alphanumériques) ou code exact (ex. `doliprane`, `paracetamol 1 g`, `60234100`).', example: 'doliprane' },
             { name: 'cis', in: 'query', schema: { type: 'string' }, description: 'Liste de codes CIS séparés par des virgules (max 50).' },
-            { name: 'substance', in: 'query', schema: { type: 'string' }, description: 'Filtre sur la substance active ou fraction thérapeutique.', example: 'paracetamol' },
+            { name: 'substance', in: 'query', schema: { type: 'string', minLength: 2, maxLength: 120 }, description: 'Filtre sur la substance active ou fraction thérapeutique (min. 2 caractères alphanumériques).', example: 'paracetamol' },
             { name: 'forme', in: 'query', schema: { type: 'string' }, description: 'Filtre sur la forme pharmaceutique (ex. `comprime`).' },
             { name: 'voie', in: 'query', schema: { type: 'string' }, description: "Filtre sur la voie d'administration (ex. `orale`).", example: 'orale' },
             { name: 'remboursement', in: 'query', schema: { type: 'boolean' }, description: 'Au moins une présentation remboursée (combinée avec `commercialisation` sur la même présentation).' },

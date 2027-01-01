@@ -166,4 +166,27 @@ describe('Real BDPM dataset verification (11 files)', () => {
       expect(bytes.byteLength).toBeGreaterThan(100_000);
     }
   });
+
+  it('serves catalog endpoints with 0 D1 data queries and exact counts on real BDPM data', async () => {
+    const original = env.DB.prepare.bind(env.DB);
+    const sqls: string[] = [];
+    env.DB.prepare = (sql) => { sqls.push(sql); return original(sql); };
+    try {
+      for (const path of ['substances?limit=100', 'generiques?limit=100', 'disponibilites?limit=100', 'ruptures?limit=100']) {
+        sqls.length = 0;
+        const page = await list(path);
+        const dataSqls = sqls.filter((s) => !s.includes('FROM active_pointer'));
+        expect(dataSqls, path).toEqual([]);
+        expect(page.meta.pagination.total).toBeGreaterThan(0);
+      }
+      const subs = await list('substances?limit=100');
+      expect(subs.meta.pagination.total).toBe(4628);
+      const gens = await list('generiques?limit=100');
+      expect(gens.meta.pagination.total).toBe(1700);
+      const dispos = await list('disponibilites?limit=100');
+      expect(dispos.meta.pagination.total).toBe(712);
+    } finally {
+      env.DB.prepare = original;
+    }
+  });
 });

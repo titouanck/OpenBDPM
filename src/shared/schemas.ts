@@ -4,6 +4,12 @@ import { isValidIsoDate, normalizeText, tokenize } from './normalize.js';
 const filterText = z.string().trim().min(1).max(120)
   .refine(value => normalizeText(value).length > 0, 'Saisissez au moins une lettre ou un chiffre.');
 
+const min2FilterText = z.string().trim().min(1).max(120)
+  .refine(
+    value => normalizeText(value).replace(/\s+/g, '').length >= 2,
+    'Saisissez au moins 2 caractères alphanumériques.'
+  );
+
 export const ALLOWED_MEDICAMENT_FIELDS = [
   'cis',
   'denomination',
@@ -47,7 +53,7 @@ export const paginationQuerySchema = z.object({
 });
 
 export const medicamentsQuerySchema = paginationQuerySchema.extend({
-  search: filterText.optional(),
+  search: min2FilterText.optional(),
   cis: z
     .string()
     .trim()
@@ -59,7 +65,7 @@ export const medicamentsQuerySchema = paginationQuerySchema.extend({
     )
     .refine((val) => val.split(',').length <= 50, 'Maximum 50 codes CIS par requête')
     .optional(),
-  substance: filterText.optional(),
+  substance: min2FilterText.optional(),
   forme: filterText.optional(),
   voie: z.string().trim().min(1).max(80).optional(),
   remboursement: booleanParamSchema.optional(),
@@ -167,7 +173,7 @@ export const apiErrorSchema = z.object({
     message: z.string(),
     details: z.unknown().optional(),
   }),
-  meta: z.record(z.unknown()),
+  meta: z.record(z.string(), z.unknown()),
 });
 
 export const apiMetaSchema = z.object({
@@ -184,7 +190,7 @@ export const apiMetaSchema = z.object({
   dates: z.object({
     dernierControleReussi: z.string().nullable(),
     dernierChangementPublie: z.string().nullable(),
-    datesOfficielles: z.record(z.string().nullable()),
+    datesOfficielles: z.record(z.string(), z.string().nullable()),
   }),
   attribution: z.object({
     source: z.string(),
@@ -224,8 +230,9 @@ export const statusResponseSchema = z.object({
     retardSecondes: z.number().int().nullable(),
     cyclesManquesEstimes: z.number().int().nullable(),
     message: z.string(),
-    datesOfficielles: z.record(z.string().nullable()),
-    volumetrie: z.record(z.number().int()).nullable(),
+    protectionActive: z.boolean().optional(),
+    datesOfficielles: z.record(z.string(), z.string().nullable()),
+    volumetrie: z.record(z.string(), z.number().int()).nullable(),
   }),
   meta: apiMetaSchema,
 });

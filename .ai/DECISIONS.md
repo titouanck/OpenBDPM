@@ -11,3 +11,6 @@
 
 ## 2026-12-31 — Plafond D1 relevé à 1 000 000 écritures/jour
 - Le plan Cloudflare payant (50 M écritures/mois incluses) rend le plafond de 85 000 inutile pour l'instant. Variable posée sur le job Scaleway, défaut du code inchangé (85 000). À rediscuter après la v1, et impérativement avant un retour au plan gratuit (~30/01/2027).
+
+## 2027-01-01 — Durcissement des coûts D1 sur Cloudflare (V1.1, contrat `/v1/*` inchangé)
+- Rester sur Cloudflare (pas de VPS) en éliminant les full-table scans : 4 petits catalogues JSON générés sur R2 et mis en RAM d’isolat (0 ligne D1 pour substances/génériques/dispos/ruptures + préfiltre `forme`), masque `pres_flags` sur `medicament_fiches`, tokens `search_tokens` étendus (2 car., `=n:`, `=d:`), table `avis_has_levels` PK, cache `activeContext` (30 s) + `caches.default` canonique sur toutes les routes GET, rate-limit différencié minute+jour UTC, et coupe-circuit `service_guard` via GraphQL D1 Analytics.

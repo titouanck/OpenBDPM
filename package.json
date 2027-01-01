@@ -21,6 +21,7 @@
     "sync:replay": "tsx src/sync/cli.ts replay",
     "sync:rollback": "tsx src/sync/cli.ts rollback",
     "sync:status": "tsx src/sync/cli.ts status",
+    "sync:guard": "tsx src/sync/cli.ts guard",
     "audit:bdpm": "tsx src/sync/cli.ts audit",
     "deploy:dry-run": "wrangler deploy --dry-run",
     "deploy": "wrangler deploy"

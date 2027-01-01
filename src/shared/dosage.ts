@@ -90,6 +90,16 @@ export function parseDosageExpression(input: string): ParsedDosage | null {
   return extractDosages(input).dosages[0] ?? null;
 }
 
+/**
+ * Clé canonique pour l'index inversé `search_tokens` (kind = 4).
+ * Permet de retrouver exactement "1 g", "1000 mg" ou "1 g / 100 ml" sans LIKE.
+ */
+export function dosageIndexToken(dosage: ParsedDosage): string {
+  const base = Number(dosage.baseValue.toPrecision(12));
+  const suffix = dosage.isConcentration ? (dosage.perClause ?? '%') : '';
+  return `=d:${dosage.dimension}:${base}:${suffix}`;
+}
+
 /** Préfiltre SQL uniquement. La vérification finale porte sur le libellé original. */
 export function equivalentQuantityTokens(dosage: ParsedDosage): string[] {
   const results = new Set<string>();

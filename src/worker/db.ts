@@ -1,6 +1,7 @@
 import { API_VERSION, ATTRIBUTION_INFO, DEGRADED_AFTER_MS, SYNC_INTERVAL_MINUTES } from '../shared/constants.js';
 import {
   areDosagesCompatible,
+  dosageIndexToken,
   equivalentQuantityTokens,
   extractDosages,
 } from '../shared/dosage.js';
@@ -10,6 +11,9 @@ import type { ApiMeta, ExportArtifact, MedicamentDetail } from '../shared/types.
 export interface ActiveContext {
   readonly activeRev: number | null;
   readonly previousRev: number | null;
+  readonly parserVersion: string | null;
+  readonly guardMode: 'normal' | 'degraded_readonly';
+  readonly guardReason: string | null;
   readonly lastAttemptAt: string | null;
   readonly lastAttemptStatus: string | null;
   readonly lastAttemptError: string | null;
@@ -22,6 +26,20 @@ export interface ActiveContext {
 }
 
 const ACTIVE_PREDICATE = 'valid_from_rev <= ? AND (valid_to_rev IS NULL OR valid_to_rev > ?)';
+
+let cachedCtx: { value: ActiveContext; expiresAt: number } | null = null;
+
+export function clearActiveContextCache(): void {
+  cachedCtx = null;
+}
+
+export function isParserV11(parserVersion: string | null): boolean {
+  if (!parserVersion) return false;
+  const parts = parserVersion.split('.').map((p) => Number.parseInt(p, 10));
+  const maj = parts[0] ?? 0;
+  const min = parts[1] ?? 0;
+  return maj > 1 || (maj === 1 && min >= 1);
+}
 
 /**
  * Calcule la borne supérieure exclusive d'un préfixe normalisé (ASCII [a-z0-9])
@@ -37,9 +55,17 @@ function pushTokenLookupClause(
   params: Array<string | number>,
   token: string,
   rev: number,
-  substanceOnly: boolean
+  substanceOnly: boolean,
+  v11: boolean
 ): void {
   if (/^\d+$/.test(token)) {
+    if (v11) {
+      const kindSql = substanceOnly ? ' AND kind IN (2, 3)' : ' AND kind IN (1, 2, 3)';
+      where.push(
+        `m.cis IN (SELECT cis FROM search_tokens WHERE token = ?${kindSql} AND valid_from_rev <= ? AND (valid_to_rev IS NULL OR valid_to_rev > ?))`
+      );
+      params.push(`=n:${token}`, rev, rev);
+    }
     // Sans unité, conserver le nombre entier. Ne pas faire correspondre
     // « 100 » à « 1000 » ni « 5 » à la partie décimale de « 0,5 ».
     const column = substanceOnly ? 's.denomination' : 'm.denomination';
@@ -51,7 +77,7 @@ function pushTokenLookupClause(
     } else {
       where.push(numeric);
     }
-  } else if (token.length >= 3) {
+  } else if (token.length >= (v11 ? 2 : 3)) {
     const upper = prefixUpperBound(token);
     const kindSql = substanceOnly ? ' AND kind IN (2, 3)' : '';
     where.push(
@@ -72,13 +98,16 @@ function pushTokenLookupClause(
 }
 
 export async function loadActiveContext(db: D1Database): Promise<ActiveContext> {
-  // Un seul instantané pour le pointeur, les dates et les exports.
+  // Un seul instantané pour le pointeur, les dates, les exports et le coupe-circuit.
   const stateRow = await db.prepare(`
     SELECT p.active_rev, p.previous_rev, s.last_attempt_at, s.last_attempt_status,
            s.last_attempt_error, s.last_success_at, s.last_published_at,
-           r.manifest_json, r.source_dates_json, r.counts_json, r.exports_json
-    FROM active_pointer p JOIN sync_state s ON s.id = p.id
+           r.parser_version, r.manifest_json, r.source_dates_json, r.counts_json, r.exports_json,
+           g.mode AS guard_mode, g.reason AS guard_reason
+    FROM active_pointer p
+    JOIN sync_state s ON s.id = p.id
     LEFT JOIN releases r ON r.rev = p.active_rev
+    LEFT JOIN service_guard g ON g.id = p.id
     WHERE p.id = 1
   `).first<{
     active_rev: number | null;
@@ -88,10 +117,13 @@ export async function loadActiveContext(db: D1Database): Promise<ActiveContext> 
     last_attempt_error: string | null;
     last_success_at: string | null;
     last_published_at: string | null;
+    parser_version: string | null;
     manifest_json: string | null;
     source_dates_json: string | null;
     counts_json: string | null;
     exports_json: string | null;
+    guard_mode: string | null;
+    guard_reason: string | null;
   }>();
   const activeRev = stateRow?.active_rev ?? null;
   const previousRev = stateRow?.previous_rev ?? null;
@@ -111,6 +143,9 @@ export async function loadActiveContext(db: D1Database): Promise<ActiveContext> 
   return {
     activeRev,
     previousRev,
+    parserVersion: stateRow?.parser_version ?? null,
+    guardMode: stateRow?.guard_mode === 'degraded_readonly' ? 'degraded_readonly' : 'normal',
+    guardReason: stateRow?.guard_reason ?? null,
     lastAttemptAt: stateRow?.last_attempt_at ?? null,
     lastAttemptStatus: stateRow?.last_attempt_status ?? null,
     lastAttemptError: stateRow?.last_attempt_error ?? null,
@@ -121,6 +156,19 @@ export async function loadActiveContext(db: D1Database): Promise<ActiveContext> 
     exports: exportsList,
     manifestJson,
   };
+}
+
+export async function loadCachedActiveContext(db: D1Database, ttlMs: number = 30_000): Promise<ActiveContext> {
+  if (ttlMs <= 0) {
+    return loadActiveContext(db);
+  }
+  const now = Date.now();
+  if (cachedCtx && now < cachedCtx.expiresAt) {
+    return cachedCtx.value;
+  }
+  const value = await loadActiveContext(db);
+  cachedCtx = { value, expiresAt: now + ttlMs };
+  return value;
 }
 
 export function buildMeta(
@@ -194,6 +242,7 @@ export function computeServiceStatus(ctx: ActiveContext, nowMs: number = Date.no
     dernierChangementPublie: ctx.lastPublishedAt,
     retardSecondes: lagSeconds,
     cyclesManquesEstimes: missedCycles,
+    protectionActive: ctx.guardMode === 'degraded_readonly',
     message: isDegraded
       ? lagMs !== null && lagMs > DEGRADED_AFTER_MS
         ? 'État dégradé : au moins deux cycles horaires de vérification ont été manqués. La dernière version valide reste servie.'
@@ -275,11 +324,19 @@ async function resolveFuzzyTerms(
   return changed ? Array.from(expanded) : [];
 }
 
+export interface SearchMedicamentsOptions {
+  parserVersion?: string | null;
+  counts?: Record<string, number> | null;
+  formesCatalog?: readonly string[] | null;
+}
+
 export async function searchMedicaments(
   db: D1Database,
   rev: number,
-  filters: MedicamentSearchFilters
+  filters: MedicamentSearchFilters,
+  opts?: SearchMedicamentsOptions
 ): Promise<{ items: Record<string, unknown>[]; total: number }> {
+  const v11 = isParserV11(opts?.parserVersion ?? null);
   const where: string[] = [`m.valid_from_rev <= ?`, `(m.valid_to_rev IS NULL OR m.valid_to_rev > ?)`];
   const params: Array<string | number> = [rev, rev];
 
@@ -317,10 +374,19 @@ export async function searchMedicaments(
       }
     } else {
       searchNorm = normalizeText(rawSearch);
-      if (dosages[0]) {
-        const variants = [...new Set(equivalentQuantityTokens(dosages[0]).map(normalizeText))];
-        where.push('(' + variants.map(() => 'm.denomination_norm LIKE ?').join(' OR ') + ')');
-        params.push(...variants.map(v => `%${v}%`));
+      if (dosages.length) {
+        if (v11) {
+          for (const dose of dosages) {
+            where.push(
+              `m.cis IN (SELECT cis FROM search_tokens WHERE token = ? AND kind = 4 AND valid_from_rev <= ? AND (valid_to_rev IS NULL OR valid_to_rev > ?))`
+            );
+            params.push(dosageIndexToken(dose), rev, rev);
+          }
+        } else {
+          const variants = [...new Set(equivalentQuantityTokens(dosages[0]!).map(normalizeText))];
+          where.push('(' + variants.map(() => 'm.denomination_norm LIKE ?').join(' OR ') + ')');
+          params.push(...variants.map(v => `%${v}%`));
+        }
       }
 
       // Ordre de pertinence : nom exact -> préfixe -> contenu
@@ -338,7 +404,7 @@ export async function searchMedicaments(
     const subTokens = tokenize(filters.substance);
     if (subTokens.length > 0) {
       for (const st of subTokens) {
-        pushTokenLookupClause(where, params, st, rev, true);
+        pushTokenLookupClause(where, params, st, rev, true, v11);
       }
     } else {
       const subNorm = normalizeText(filters.substance);
@@ -349,8 +415,16 @@ export async function searchMedicaments(
     }
   }
   if (filters.forme) {
-    where.push(`m.forme_norm LIKE ?`);
-    params.push(`%${normalizeText(filters.forme)}%`);
+    const formeNorm = normalizeText(filters.forme);
+    if (v11 && opts?.formesCatalog) {
+      const matched = opts.formesCatalog.filter((f) => f.includes(formeNorm));
+      if (matched.length === 0) return { items: [], total: 0 };
+      where.push('m.forme_norm IN (SELECT value FROM json_each(?))');
+      params.push(JSON.stringify(matched));
+    } else {
+      where.push(`m.forme_norm LIKE ?`);
+      params.push(`%${formeNorm}%`);
+    }
   }
   if (filters.voie) {
     const vNorm = normalizeText(filters.voie);
@@ -363,41 +437,65 @@ export async function searchMedicaments(
   // Les filtres portant sur une présentation (remboursement, commercialisation)
   // doivent être satisfaits par la MÊME présentation.
   if (filters.remboursement !== undefined || filters.commercialisation !== undefined) {
-    const presConds: string[] = [
-      `p.cis = m.cis`,
-      `p.valid_from_rev <= ?`,
-      `(p.valid_to_rev IS NULL OR p.valid_to_rev > ?)`,
-    ];
-    params.push(rev, rev);
-    if (filters.remboursement !== undefined) {
-      presConds.push(`p.remboursee = ?`);
-      params.push(filters.remboursement ? 1 : 0);
+    if (v11) {
+      let mask = 0;
+      if (filters.remboursement !== undefined && filters.commercialisation !== undefined) {
+        mask = filters.remboursement
+          ? (filters.commercialisation ? 8 : 4)
+          : (filters.commercialisation ? 2 : 1);
+      } else if (filters.remboursement !== undefined) {
+        mask = filters.remboursement ? 12 : 3;
+      } else {
+        mask = filters.commercialisation ? 10 : 5;
+      }
+      where.push(`(m.pres_flags & ${mask}) != 0`);
+    } else {
+      const presConds: string[] = [
+        `p.cis = m.cis`,
+        `p.valid_from_rev <= ?`,
+        `(p.valid_to_rev IS NULL OR p.valid_to_rev > ?)`,
+      ];
+      params.push(rev, rev);
+      if (filters.remboursement !== undefined) {
+        presConds.push(`p.remboursee = ?`);
+        params.push(filters.remboursement ? 1 : 0);
+      }
+      if (filters.commercialisation !== undefined) {
+        presConds.push(`p.commercialisee = ?`);
+        params.push(filters.commercialisation ? 1 : 0);
+      }
+      where.push(`EXISTS (SELECT 1 FROM presentations p WHERE ${presConds.join(' AND ')})`);
     }
-    if (filters.commercialisation !== undefined) {
-      presConds.push(`p.commercialisee = ?`);
-      params.push(filters.commercialisation ? 1 : 0);
-    }
-    where.push(`EXISTS (SELECT 1 FROM presentations p WHERE ${presConds.join(' AND ')})`);
   }
 
   if (filters.generique !== undefined) {
-    where.push(`m.has_generique = ?`);
-    params.push(filters.generique ? 1 : 0);
+    where.push(`m.has_generique = ${filters.generique ? 1 : 0}`);
   }
   if (filters.rupture !== undefined) {
-    where.push(`m.has_rupture = ?`);
-    params.push(filters.rupture ? 1 : 0);
+    where.push(`m.has_rupture = ${filters.rupture ? 1 : 0}`);
   }
   if (filters.mitm !== undefined) {
-    where.push(`m.is_mitm = ?`);
-    params.push(filters.mitm ? 1 : 0);
+    where.push(`m.is_mitm = ${filters.mitm ? 1 : 0}`);
   }
+
+  const hasAnyFilter = Boolean(
+    rawSearch ||
+    filters.cis ||
+    filters.substance ||
+    filters.forme ||
+    filters.voie ||
+    filters.remboursement !== undefined ||
+    filters.commercialisation !== undefined ||
+    filters.generique !== undefined ||
+    filters.rupture !== undefined ||
+    filters.mitm !== undefined
+  );
 
   // Les filtres communs (dont la liste CIS) restent identiques après correction.
   const runSearchQuery = async (words: string[]) => {
     const clauses = [...where];
     const queryParams = [...params];
-    for (const word of words) pushTokenLookupClause(clauses, queryParams, word, rev, false);
+    for (const word of words) pushTokenLookupClause(clauses, queryParams, word, rev, false, v11);
     const whereSql = clauses.join(' AND ');
     let orderSql = 'm.denomination_norm ASC, m.cis ASC';
     const orderParams: Array<string | number> = [];
@@ -433,10 +531,15 @@ export async function searchMedicaments(
       return { total: matches.length, results: page.results };
     }
 
-    const countRow = await db.prepare(
-      `SELECT COUNT(*) AS total FROM medicament_fiches m WHERE ${whereSql}`
-    ).bind(...queryParams).first<{ total: number }>();
-    const total = countRow?.total ?? 0;
+    let total: number;
+    if (!hasAnyFilter && opts?.counts?.specialites !== undefined) {
+      total = opts.counts.specialites;
+    } else {
+      const countRow = await db.prepare(
+        `SELECT COUNT(*) AS total FROM medicament_fiches m WHERE ${whereSql}`
+      ).bind(...queryParams).first<{ total: number }>();
+      total = countRow?.total ?? 0;
+    }
     if (offset >= total) return { total, results: [] };
     const { results } = await db.prepare(
       `SELECT m.cis, m.summary_json FROM medicament_fiches m
@@ -684,4 +787,112 @@ export async function getFullMedicamentFiche(db: D1Database, rev: number, cis: s
     informationsImportantes,
     membresGroupeGenerique,
   };
+}
+
+export async function queryAvisHas(
+  db: D1Database,
+  rev: number,
+  parsed: { cis?: string; dossier?: string; smr?: string; asmr?: string; page: number; limit: number },
+  opts?: { parserVersion?: string | null; counts?: Record<string, number> | null }
+): Promise<{ items: ReturnType<typeof mapAvisHasRow>[]; total: number }> {
+  const v11 = isParserV11(opts?.parserVersion ?? null);
+  const offset = (parsed.page - 1) * parsed.limit;
+  const hasFilter = Boolean(parsed.cis || parsed.dossier || parsed.smr || parsed.asmr);
+
+  if (v11 && (parsed.smr || parsed.asmr)) {
+    const primaryKind = parsed.smr ? 'smr' : 'asmr';
+    const primaryLevel = normalizeText((parsed.smr ?? parsed.asmr)!);
+    const where: string[] = [
+      'l.kind = ?',
+      'l.level_norm = ?',
+      'l.valid_from_rev <= ?',
+      '(l.valid_to_rev IS NULL OR l.valid_to_rev > ?)',
+    ];
+    const params: Array<string | number> = [primaryKind, primaryLevel, rev, rev];
+
+    if (parsed.smr && parsed.asmr) {
+      where.push(`EXISTS (
+        SELECT 1 FROM avis_has_levels l2
+        WHERE l2.kind = 'asmr' AND l2.level_norm = ?
+          AND l2.last_date_avis = l.last_date_avis
+          AND l2.cis = l.cis
+          AND l2.code_dossier_has = l.code_dossier_has
+          AND l2.valid_from_rev <= ? AND (l2.valid_to_rev IS NULL OR l2.valid_to_rev > ?)
+      )`);
+      params.push(normalizeText(parsed.asmr), rev, rev);
+    }
+    if (parsed.cis) {
+      where.push('l.cis = ?');
+      params.push(parsed.cis);
+    }
+    if (parsed.dossier) {
+      where.push('l.code_dossier_has = ?');
+      params.push(parsed.dossier);
+    }
+
+    const whereSql = where.join(' AND ');
+    const countRow = await db
+      .prepare(`SELECT COUNT(*) AS total FROM avis_has_levels l WHERE ${whereSql}`)
+      .bind(...params)
+      .first<{ total: number }>();
+    const total = countRow?.total ?? 0;
+    if (offset >= total) return { items: [], total };
+
+    const { results } = await db
+      .prepare(
+        `SELECT a.cis, a.code_dossier_has, a.smr_json, a.asmr_json, a.liens_ct_json, a.last_date_avis, a.orphan_cis
+         FROM avis_has_levels l
+         JOIN avis_has a
+           ON a.cis = l.cis
+          AND a.code_dossier_has = l.code_dossier_has
+          AND a.valid_from_rev <= ? AND (a.valid_to_rev IS NULL OR a.valid_to_rev > ?)
+         WHERE ${whereSql}
+         ORDER BY l.last_date_avis DESC, l.cis ASC, l.code_dossier_has ASC
+         LIMIT ? OFFSET ?`
+      )
+      .bind(rev, rev, ...params, parsed.limit, offset)
+      .all<Record<string, unknown>>();
+
+    return { items: results.map(mapAvisHasRow), total };
+  }
+
+  const where = ['valid_from_rev <= ?', '(valid_to_rev IS NULL OR valid_to_rev > ?)'];
+  const params: Array<string | number> = [rev, rev];
+  if (parsed.cis) { where.push('cis = ?'); params.push(parsed.cis); }
+  if (parsed.dossier) { where.push('code_dossier_has = ?'); params.push(parsed.dossier); }
+  // Repli si parser_version < 1.1.0 : comparer la valeur exacte du niveau.
+  for (const key of ['smr', 'asmr'] as const) {
+    const level = parsed[key];
+    if (!level) continue;
+    where.push(`EXISTS (
+      SELECT 1 FROM json_each(${key}_json) entry
+      WHERE lower(replace(replace(json_extract(entry.value, '$.valeur'), 'é', 'e'), 'É', 'e')) = ?
+    )`);
+    params.push(level.toLowerCase().replaceAll('é', 'e'));
+  }
+
+  const whereSql = where.join(' AND ');
+  let total: number;
+  if (!hasFilter && opts?.counts?.avis_has !== undefined) {
+    total = opts.counts.avis_has;
+  } else {
+    const countRow = await db
+      .prepare(`SELECT COUNT(*) AS total FROM avis_has WHERE ${whereSql}`)
+      .bind(...params)
+      .first<{ total: number }>();
+    total = countRow?.total ?? 0;
+  }
+  if (offset >= total) return { items: [], total };
+
+  const { results } = await db
+    .prepare(
+      `SELECT cis, code_dossier_has, smr_json, asmr_json, liens_ct_json, last_date_avis, orphan_cis
+       FROM avis_has WHERE ${whereSql}
+       ORDER BY last_date_avis DESC, cis ASC, code_dossier_has ASC
+       LIMIT ? OFFSET ?`
+    )
+    .bind(...params, parsed.limit, offset)
+    .all<Record<string, unknown>>();
+
+  return { items: results.map(mapAvisHasRow), total };
 }

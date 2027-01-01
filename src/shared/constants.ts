@@ -1,5 +1,12 @@
 export const API_VERSION = '1.0.0';
-export const PARSER_VERSION = '1.0.0';
+export const PARSER_VERSION = '1.1.0';
+
+export const CATALOG_NAMES = ['substances', 'generiques', 'disponibilites', 'formes'] as const;
+export type CatalogName = (typeof CATALOG_NAMES)[number];
+
+export function catalogR2Key(rev: number, name: CatalogName): string {
+  return `catalogs/rev-${rev}/${name}.json`;
+}
 
 export const BDPM_ORIGIN = 'https://base-donnees-publique.medicaments.gouv.fr';
 export const BDPM_DOWNLOAD_PAGE_URL = `${BDPM_ORIGIN}/telechargement`;

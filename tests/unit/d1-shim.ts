@@ -119,8 +119,15 @@ export function makeWorkerEnv(sqlitePath: string, storage: MemoryStorage, overri
     ASSETS: { fetch: async () => new Response('Not found', { status: 404 }) } as unknown as Fetcher,
     PUBLIC_API_URL: 'http://localhost:8787',
     RATE_LIMIT_PER_MIN: '90',
+    SEARCH_RATE_LIMIT_PER_MIN: '60',
+    DETAIL_RATE_LIMIT_PER_MIN: '300',
     EXPORT_RATE_LIMIT_PER_MIN: '10',
+    SEARCH_DAILY_LIMIT_PER_IP: '2000',
+    LIST_DAILY_LIMIT_PER_IP: '3000',
+    DETAIL_DAILY_LIMIT_PER_IP: '10000',
+    EXPORT_DAILY_LIMIT_PER_IP: '30',
     CACHE_TTL_SECONDS: '0',
+    EDGE_CACHE_TTL_SECONDS: '0',
     ...overrides,
   } as unknown as Env;
 }

@@ -5,6 +5,13 @@ import { parseAllBdpmFiles } from '../shared/bdpm-parsers.js';
 import { BDPM_SOURCES } from '../shared/constants.js';
 import { CloudflareD1HttpDb, LocalSqliteDb, type SyncDb } from './d1-client.js';
 import { rollbackRelease, runSync } from './engine.js';
+import {
+  checkD1UsageGuard,
+  DEFAULT_DAILY_READ_THRESHOLD,
+  DEFAULT_MONTHLY_READ_THRESHOLD,
+  getServiceGuard,
+  setServiceGuard,
+} from './guard.js';
 import { LocalFsStorage, R2S3Storage, type ObjectStorage } from './storage.js';
 import { validateDataset } from './validation.js';
 
@@ -114,8 +121,29 @@ async function main(): Promise<void> {
       process.exit(result.ok ? 0 : 1);
     }
 
+    if (command === 'guard') {
+      const sub = process.argv[3] ?? 'status';
+      if (sub === 'status') {
+        console.log(JSON.stringify(await getServiceGuard(db), null, 2));
+        return;
+      }
+      if (sub === 'normal') {
+        await setServiceGuard(db, { mode: 'normal', reason: null });
+        console.log(JSON.stringify(await getServiceGuard(db), null, 2));
+        return;
+      }
+      if (sub === 'degraded') {
+        const reason = process.argv.slice(4).join(' ').trim() || 'Activation manuelle du mode protection';
+        await setServiceGuard(db, { mode: 'degraded_readonly', reason });
+        console.log(JSON.stringify(await getServiceGuard(db), null, 2));
+        return;
+      }
+      console.error(`Sous-commande guard inconnue : ${sub}. Attendu : status | normal | degraded [raison]`);
+      process.exit(1);
+    }
+
     if (command !== 'sync' && command !== 'replay') {
-      console.error(`Commande inconnue : ${command}. Attendu : sync | replay | rollback | status | audit`);
+      console.error(`Commande inconnue : ${command}. Attendu : sync | replay | rollback | status | guard | audit`);
       process.exit(1);
     }
 
@@ -153,6 +181,29 @@ async function main(): Promise<void> {
         2
       )
     );
+
+    if (
+      command === 'sync' &&
+      db instanceof CloudflareD1HttpDb &&
+      process.env.D1_GUARD_ENABLED !== 'false'
+    ) {
+      const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+      const databaseId = process.env.CLOUDFLARE_D1_DATABASE_ID?.trim();
+      const apiToken = process.env.CLOUDFLARE_D1_API_TOKEN?.trim();
+      if (accountId && databaseId && apiToken) {
+        const guardResult = await checkD1UsageGuard({
+          db,
+          accountId,
+          databaseId,
+          apiToken,
+          dailyReadThreshold: numEnv('D1_GUARD_DAILY_READ_THRESHOLD', DEFAULT_DAILY_READ_THRESHOLD),
+          monthlyReadThreshold: numEnv('D1_GUARD_MONTHLY_READ_THRESHOLD', DEFAULT_MONTHLY_READ_THRESHOLD),
+          alertWebhookUrl: process.env.D1_GUARD_ALERT_WEBHOOK_URL?.trim() || undefined,
+        });
+        console.log(JSON.stringify({ event: 'd1_guard_check', ...guardResult }));
+      }
+    }
+
     if (result.status === 'failed') {
       process.exit(1);
     }

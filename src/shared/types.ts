@@ -170,6 +170,34 @@ export interface ExportArtifact {
   readonly sha256: string;
 }
 
+export interface SubstanceCatalogItem {
+  readonly codeSubstance: string;
+  readonly denomination: string;
+  readonly norm: string;
+  readonly nature: string;
+  readonly nbSpecialites: number;
+}
+
+export interface GeneriqueGroupCatalogItem {
+  readonly groupeId: string;
+  readonly libelleGroupe: string;
+  readonly norm: string;
+  readonly nbSpecialites: number;
+}
+
+export interface DisponibiliteCatalogItem {
+  readonly cis: string;
+  readonly cip13: string | null;
+  readonly portee: 'cis' | 'cip13';
+  readonly codeStatut: string;
+  readonly libelleStatut: string;
+  readonly dateDebut: string | null;
+  readonly dateMiseAJour: string | null;
+  readonly dateRemiseDisposition: string | null;
+  readonly urlAnsm: string | null;
+  readonly cisOrphelin: boolean;
+}
+
 export interface HasEvaluationEntry {
   readonly motifEvaluation: string | null;
   readonly dateAvis: string | null;

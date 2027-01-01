@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { BDPM_SOURCES } from '../../src/shared/constants.js';
 import { statusResponseSchema } from '../../src/shared/schemas.js';
 import { rollbackRelease, runSync } from '../../src/sync/engine.js';
-import app from '../../src/worker/index.js';
+import app, { resetWorkerStateForTests } from '../../src/worker/index.js';
 import { createTestDb, makeWorkerEnv, MemoryStorage } from './d1-shim.js';
 
 function writeMinimalFixture(rawDir: string, overrides: Partial<Record<string, string>> = {}) {
@@ -56,6 +56,7 @@ describe('End-to-end sync engine + Worker API', () => {
   let storage: MemoryStorage;
 
   beforeEach(() => {
+    resetWorkerStateForTests();
     tmpDir = mkdtempSync(join(tmpdir(), 'openbdpm-test-'));
     sqlitePath = join(tmpDir, 'test.sqlite');
     rawDir = join(tmpDir, 'raw');
@@ -413,8 +414,12 @@ describe('End-to-end sync engine + Worker API', () => {
     });
     expect(r3.rev).toBe(3);
 
-    // Vérifie la purge des exports R2 rev 1 et la conservation de rev 2 et des bruts SHA-256
+    // Vérifie la purge des exports R2 rev 1 et des catalogues rev 1, et la conservation de rev 2 et des bruts SHA-256
     expect(await storage.exists(rev1ExportKey)).toBe(false);
+    expect(await storage.exists('catalogs/rev-1/substances.json')).toBe(false);
+    expect(await storage.exists('catalogs/rev-1/formes.json')).toBe(false);
+    expect(await storage.exists('catalogs/rev-2/substances.json')).toBe(true);
+    expect(await storage.exists('catalogs/rev-3/substances.json')).toBe(true);
     expect(await storage.exists('exports/rev-2/openbdpm-v2.sqlite')).toBe(true);
     expect(await storage.exists('exports/rev-3/openbdpm-v3.sqlite')).toBe(true);
     const rawKeys = Array.from(storage.map.keys()).filter((k) => k.startsWith('raw/sha256/'));
@@ -455,9 +460,10 @@ describe('End-to-end sync engine + Worker API', () => {
     let status = 'paused_budget';
     let guard = 0;
 
-    // Force des pauses en plein milieu de chaque table (batchSize = 1, budget très bas)
+    // Force des pauses en plein milieu de chaque table (batchSize = 1, budget très bas :
+    // 3 écritures de démarrage + writeFactor 4 sur medicament_fiches = 7 <= 8, 2e ligne > 8)
     const baseMs = Date.UTC(2026, 11, 1, 12, 0, 0);
-    while (status !== 'completed' && guard < 100) {
+    while (status !== 'completed' && guard < 150) {
       guard++;
       const currentDay = new Date(baseMs + dayNum * 86_400_000);
       const res = await runSync({
@@ -467,7 +473,7 @@ describe('End-to-end sync engine + Worker API', () => {
         localRawDir: rawDir,
         allowSmallFixture: true,
         batchSize: 1,
-        dailyWriteBudget: 6,
+        dailyWriteBudget: 8,
         now: () => currentDay,
       });
       status = res.status;

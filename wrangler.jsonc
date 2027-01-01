@@ -34,8 +34,15 @@
   "vars": {
     "PUBLIC_API_URL": "https://openbdpm.korch.app",
     "RATE_LIMIT_PER_MIN": "90",
+    "SEARCH_RATE_LIMIT_PER_MIN": "60",
+    "DETAIL_RATE_LIMIT_PER_MIN": "300",
     "EXPORT_RATE_LIMIT_PER_MIN": "10",
-    "CACHE_TTL_SECONDS": "300"
+    "SEARCH_DAILY_LIMIT_PER_IP": "2000",
+    "LIST_DAILY_LIMIT_PER_IP": "3000",
+    "DETAIL_DAILY_LIMIT_PER_IP": "10000",
+    "EXPORT_DAILY_LIMIT_PER_IP": "30",
+    "CACHE_TTL_SECONDS": "300",
+    "EDGE_CACHE_TTL_SECONDS": "86400"
   },
   "observability": {
     "enabled": true,

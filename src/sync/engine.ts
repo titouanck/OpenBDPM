@@ -17,9 +17,12 @@ import {
 import {
   BDPM_DOWNLOAD_PAGE_URL,
   BDPM_SOURCES,
+  CATALOG_NAMES,
+  catalogR2Key,
   PARSER_VERSION,
   type BdpmSourceId,
 } from '../shared/constants.js';
+import { dosageIndexToken, extractDosages } from '../shared/dosage.js';
 import { normalizeText, tokenize } from '../shared/normalize.js';
 import type {
   ExportArtifact,
@@ -37,6 +40,7 @@ import {
   safeFetchBdpm,
   type DiscoveredResource,
 } from './discovery.js';
+import { generateAndUploadCatalogs } from './catalogs.js';
 import { generateAndUploadExports, type GeneratedExports, type SourceLoader } from './exports.js';
 import type { ObjectStorage } from './storage.js';
 import type { ValidationAnomaly } from './validation.js';
@@ -107,7 +111,7 @@ interface ChangeEntry {
 }
 
 const LOCK_NAME = 'bdpm_sync_main';
-const TABLE_PLAN_COUNT = 12;
+const TABLE_PLAN_COUNT = 13;
 
 const MINIMUM_EXPECTED_ROWS: Partial<Record<BdpmSourceId, number>> = {
   specialites: 1000,
@@ -230,8 +234,15 @@ async function buildTablePlanAt(
   switch (index) {
     case 0: {
       const presByCis = new Map<string, number>();
+      const presFlagsByCis = new Map<string, number>();
       for (const p of (await loadSource('presentations')).rows) {
         presByCis.set(p.cis, (presByCis.get(p.cis) ?? 0) + 1);
+        const presCommercialisee =
+          p.etatCommercialisation.toLowerCase().includes('déclaration de commercialisation') &&
+          !p.etatCommercialisation.toLowerCase().includes('arrêt');
+        const remboursee = p.tauxRemboursement.length > 0;
+        const bit = remboursee ? (presCommercialisee ? 8 : 4) : (presCommercialisee ? 2 : 1);
+        presFlagsByCis.set(p.cis, (presFlagsByCis.get(p.cis) ?? 0) | bit);
       }
       const cpdByCis = new Map<string, string[]>();
       for (const r of (await loadSource('cpd')).rows) {
@@ -324,7 +335,8 @@ async function buildTablePlanAt(
         };
         const summaryJson = JSON.stringify(summary);
         const detailJson = JSON.stringify(detail);
-        const hash = sha256NodeText(detailJson).slice(0, 32);
+        const presFlags = presFlagsByCis.get(s.cis) ?? 0;
+        const hash = sha256NodeText(`${detailJson}|${presFlags}`).slice(0, 32);
 
         return {
           pkValues: [s.cis],
@@ -337,7 +349,7 @@ async function buildTablePlanAt(
             s.numeroAutorisationEuropeenne, s.titulaires.join('; '), s.surveillanceRenforcee ? 1 : 0,
             gen ? 1 : 0, ruptureCis.has(s.cis) ? 1 : 0, tensionCis.has(s.cis) ? 1 : 0,
             mitm ? 1 : 0, mitm?.codeAtc ?? null, gen?.groupeId ?? null,
-            summaryJson, detailJson,
+            presFlags, summaryJson, detailJson,
           ],
           cisForChange: s.cis,
           entityId: s.cis,
@@ -355,10 +367,10 @@ async function buildTablePlanAt(
           'statut_amm', 'type_procedure', 'etat_commercialisation', 'commercialisee',
           'date_amm', 'statut_bdm', 'numero_eur', 'titulaires', 'surveillance_renforcee',
           'has_generique', 'has_rupture', 'has_tension', 'is_mitm', 'code_atc',
-          'groupe_generique_id', 'summary_json', 'detail_json',
+          'groupe_generique_id', 'pres_flags', 'summary_json', 'detail_json',
         ],
         rows: ficheRows,
-        writeFactor: 2,
+        writeFactor: 4,
         removedSql: {
           entityId: 'cis',
           summary: "json_object('denomination', denomination, 'etatCommercialisation', etat_commercialisation)",
@@ -697,26 +709,32 @@ async function buildTablePlanAt(
 
     case 11: {
       const tokenKinds = new Map<string, { token: string; cis: string; kind: number }>();
+      const addToken = (token: string, cis: string, kindBit: number) => {
+        const tk = `${token}\x1f${cis}`;
+        const prev = tokenKinds.get(tk);
+        if (prev) prev.kind |= kindBit;
+        else tokenKinds.set(tk, { token, cis, kind: kindBit });
+      };
+      const addTextTokens = (raw: string, cis: string, kindBit: number) => {
+        const norm = normalizeText(raw);
+        if (!norm) return;
+        for (const t of norm.split(' ')) {
+          if (/^\d+$/.test(t)) addToken(`=n:${t}`, cis, kindBit);
+          else if (t.length >= 2) addToken(t, cis, kindBit);
+        }
+        for (const m of norm.matchAll(/\b\d{1,3}(?: \d{3})+\b/g)) {
+          addToken(`=n:${m[0].replace(/ /g, '')}`, cis, kindBit);
+        }
+      };
       for (const s of (await loadSource('specialites')).rows) {
-        for (const t of tokenize(s.denomination)) {
-          if (t.length >= 3 && !/^\d+$/.test(t)) {
-            const tk = `${t}\x1f${s.cis}`;
-            const prev = tokenKinds.get(tk);
-            if (prev) prev.kind |= 1;
-            else tokenKinds.set(tk, { token: t, cis: s.cis, kind: 1 });
-          }
+        addTextTokens(s.denomination, s.cis, 1);
+        for (const d of extractDosages(s.denomination).dosages) {
+          addToken(dosageIndexToken(d), s.cis, 4);
         }
       }
       for (const c of (await loadSource('compositions')).rows) {
         if (!validCisSet.has(c.cis)) continue;
-        for (const t of tokenize(c.denominationSubstance)) {
-          if (t.length >= 3 && !/^\d+$/.test(t)) {
-            const tk = `${t}\x1f${c.cis}`;
-            const prev = tokenKinds.get(tk);
-            if (prev) prev.kind |= 2;
-            else tokenKinds.set(tk, { token: t, cis: c.cis, kind: 2 });
-          }
-        }
+        addTextTokens(c.denominationSubstance, c.cis, 2);
       }
       const rows: TableRowDef[] = Array.from(tokenKinds.values()).map((entry) => ({
         pkValues: [entry.token, entry.cis],
@@ -733,6 +751,56 @@ async function buildTablePlanAt(
         entityType: 'search_token',
         pkCols: ['token', 'cis'],
         insertCols: ['token', 'cis', 'kind'],
+        rows,
+        writeFactor: 1,
+      };
+    }
+
+    case 12: {
+      const avisMap = new Map<string, { cis: string; codeDossierHas: string; smr: string[]; asmr: string[]; lastDate: string | null }>();
+      for (const s of (await loadSource('has_smr')).rows) {
+        const k = `${s.cis}\x1f${s.codeDossierHas}`;
+        const entry = avisMap.get(k) ?? { cis: s.cis, codeDossierHas: s.codeDossierHas, smr: [], asmr: [], lastDate: null };
+        if (s.valeur) entry.smr.push(s.valeur);
+        if (s.dateAvis && (!entry.lastDate || s.dateAvis > entry.lastDate)) entry.lastDate = s.dateAvis;
+        avisMap.set(k, entry);
+      }
+      for (const a of (await loadSource('has_asmr')).rows) {
+        const k = `${a.cis}\x1f${a.codeDossierHas}`;
+        const entry = avisMap.get(k) ?? { cis: a.cis, codeDossierHas: a.codeDossierHas, smr: [], asmr: [], lastDate: null };
+        if (a.valeur) entry.asmr.push(a.valeur);
+        if (a.dateAvis && (!entry.lastDate || a.dateAvis > entry.lastDate)) entry.lastDate = a.dateAvis;
+        avisMap.set(k, entry);
+      }
+      const seen = new Set<string>();
+      const rows: TableRowDef[] = [];
+      for (const a of avisMap.values()) {
+        const lastDate = a.lastDate ?? '';
+        for (const [kind, vals] of [['smr', a.smr], ['asmr', a.asmr]] as const) {
+          for (const rawVal of vals) {
+            const levelNorm = normalizeText(rawVal);
+            if (!levelNorm) continue;
+            const pkKey = `${kind}\x1f${levelNorm}\x1f${lastDate}\x1f${a.cis}\x1f${a.codeDossierHas}`;
+            if (seen.has(pkKey)) continue;
+            seen.add(pkKey);
+            rows.push({
+              pkValues: [kind, levelNorm, lastDate, a.cis, a.codeDossierHas],
+              pkKey,
+              hash: '1',
+              insertValues: [kind, levelNorm, lastDate, a.cis, a.codeDossierHas],
+              cisForChange: null,
+              entityId: `${kind}:${levelNorm}:${a.cis}:${a.codeDossierHas}`,
+              officialDate: null,
+              changeSummary: {},
+            });
+          }
+        }
+      }
+      return {
+        table: 'avis_has_levels',
+        entityType: 'avis_has_level',
+        pkCols: ['kind', 'level_norm', 'last_date_avis', 'cis', 'code_dossier_has'],
+        insertCols: ['kind', 'level_norm', 'last_date_avis', 'cis', 'code_dossier_has'],
         rows,
         writeFactor: 1,
       };
@@ -893,6 +961,7 @@ async function validateStreaming(
   const enrichedSources: SourceFileMetadata[] = [];
   const validCisSet = new Set<string>();
   const evalDossiers = new Set<string>();
+  const avisPairs = new Set<string>();
   const hasLinkDossiers = new Set<string>();
 
   const metaById = new Map(snapshot.sources.map((s) => [s.sourceId, s]));
@@ -911,6 +980,7 @@ async function validateStreaming(
     } else if (spec.id === 'has_smr' || spec.id === 'has_asmr') {
       for (const row of (report as ParsedDataset['has_smr']).rows) {
         evalDossiers.add(row.codeDossierHas);
+        avisPairs.add(`${row.cis}\x1f${row.codeDossierHas}`);
       }
     } else if (spec.id === 'has_liens') {
       for (const row of (report as ParsedDataset['has_liens']).rows) {
@@ -992,6 +1062,8 @@ async function validateStreaming(
       parsedRows: report.parsedRows,
     });
   }
+
+  counts.avis_has = avisPairs.size;
 
   let orphanDossierCount = 0;
   for (const d of hasLinkDossiers) {
@@ -1221,7 +1293,7 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
     for (let tIdx = cursor.tableIndex; tIdx < TABLE_PLAN_COUNT; tIdx++) {
       const plan = await buildTablePlanAt(tIdx, loadSource, validCisSet, officialDateBySource);
       const changesToLog: ChangeEntry[] = [];
-      const trackChanges = activeRev !== null && !['search_term', 'search_token', 'voie'].includes(plan.entityType);
+      const trackChanges = activeRev !== null && !['search_term', 'search_token', 'voie', 'avis_has_level'].includes(plan.entityType);
       const hasCis = plan.insertCols.includes('cis');
       const selectCols = [...new Set([...plan.pkCols, 'content_hash', 'valid_to_rev', ...(trackChanges && hasCis ? ['cis'] : [])])].join(', ') +
         (trackChanges && plan.removedSql
@@ -1434,6 +1506,13 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
     }
 
     const publishIso = nowFn().toISOString();
+    await generateAndUploadCatalogs({
+      rev: targetRev,
+      loadSource,
+      validCisSet,
+      storage: options.storage,
+    });
+
     let exportsResult: GeneratedExports | undefined;
     let exportArtifacts: ExportArtifact[] = [];
     if (!options.skipExports) {
@@ -1668,6 +1747,7 @@ const MVCC_TABLES = [
   'mitm',
   'search_terms',
   'search_tokens',
+  'avis_has_levels',
 ] as const;
 
 export interface CleanupResult {
@@ -1732,25 +1812,32 @@ export async function cleanupOldRevisions(params: {
       `SELECT rev, exports_json FROM releases
        WHERE status IN ('superseded', 'rolled_back')
          AND rev < ?
-         AND exports_json IS NOT NULL
-         AND exports_json != '[]'`,
-      [minRetainedRev]
+         AND ((exports_json IS NOT NULL AND exports_json != '[]') OR rev >= ?)`,
+      [minRetainedRev, minRetainedRev - 3]
     );
     for (const rel of oldReleases) {
-      if (!rel.exports_json) continue;
       let artifacts: ExportArtifact[] = [];
-      try {
-        artifacts = JSON.parse(rel.exports_json) as ExportArtifact[];
-      } catch {
-        artifacts = [];
-      }
-      for (const art of artifacts) {
-        if (art.r2Key.startsWith('exports/')) {
-          await params.storage.delete(art.r2Key);
-          exportsDeleted++;
+      if (rel.exports_json && rel.exports_json !== '[]') {
+        try {
+          artifacts = JSON.parse(rel.exports_json) as ExportArtifact[];
+        } catch {
+          artifacts = [];
+        }
+        for (const art of artifacts) {
+          if (art.r2Key.startsWith('exports/')) {
+            await params.storage.delete(art.r2Key);
+            exportsDeleted++;
+          }
         }
       }
-      if (hasBudget(2)) {
+      for (const name of CATALOG_NAMES) {
+        try {
+          await params.storage.delete(catalogR2Key(rel.rev, name));
+        } catch {
+          // catalogue déjà supprimé ou absent
+        }
+      }
+      if (rel.exports_json && rel.exports_json !== '[]' && hasBudget(2)) {
         await params.db.execute(`UPDATE releases SET exports_json = '[]' WHERE rev = ?`, [rel.rev]);
       }
     }
