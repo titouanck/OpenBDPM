@@ -189,4 +189,22 @@ describe('Real BDPM dataset verification (11 files)', () => {
       env.DB.prepare = original;
     }
   });
+
+  it('exposes accurate BDPM quality report on /v1/qualite', async () => {
+    const res = await app.request('/v1/qualite', {}, env);
+    expect(res.status).toBe(200);
+    const body = await res.json() as {
+      data: {
+        resume: { nbFichiersSources: number; doublonsDedupliques: number; lignesVides: number; lignesRejetees: number };
+        anomalies: Array<{ code: string }>;
+      };
+    };
+    expect(body.data.resume.nbFichiersSources).toBe(11);
+    expect(body.data.resume.doublonsDedupliques).toBe(21);
+    expect(body.data.resume.lignesVides).toBe(9);
+    expect(body.data.resume.lignesRejetees).toBe(0);
+    const codes = new Set(body.data.anomalies.map((a) => a.code));
+    expect(codes.has('ORPHAN_CIS')).toBe(true);
+    expect(codes.has('ORPHAN_HAS_DOSSIERS')).toBe(true);
+  });
 });

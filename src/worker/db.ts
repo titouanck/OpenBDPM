@@ -23,6 +23,7 @@ export interface ActiveContext {
   readonly counts: Record<string, number> | null;
   readonly exports: ExportArtifact[];
   readonly manifestJson: string | null;
+  readonly anomaliesJson: string | null;
 }
 
 const ACTIVE_PREDICATE = 'valid_from_rev <= ? AND (valid_to_rev IS NULL OR valid_to_rev > ?)';
@@ -102,7 +103,7 @@ export async function loadActiveContext(db: D1Database): Promise<ActiveContext> 
   const stateRow = await db.prepare(`
     SELECT p.active_rev, p.previous_rev, s.last_attempt_at, s.last_attempt_status,
            s.last_attempt_error, s.last_success_at, s.last_published_at,
-           r.parser_version, r.manifest_json, r.source_dates_json, r.counts_json, r.exports_json,
+           r.parser_version, r.manifest_json, r.source_dates_json, r.counts_json, r.exports_json, r.anomalies_json,
            g.mode AS guard_mode, g.reason AS guard_reason
     FROM active_pointer p
     JOIN sync_state s ON s.id = p.id
@@ -122,6 +123,7 @@ export async function loadActiveContext(db: D1Database): Promise<ActiveContext> 
     source_dates_json: string | null;
     counts_json: string | null;
     exports_json: string | null;
+    anomalies_json: string | null;
     guard_mode: string | null;
     guard_reason: string | null;
   }>();
@@ -155,6 +157,7 @@ export async function loadActiveContext(db: D1Database): Promise<ActiveContext> 
     counts,
     exports: exportsList,
     manifestJson,
+    anomaliesJson: stateRow?.anomalies_json ?? null,
   };
 }
 
@@ -249,6 +252,94 @@ export function computeServiceStatus(ctx: ActiveContext, nowMs: number = Date.no
         : 'État dégradé : la dernière tentative de synchronisation a échoué. La dernière version valide reste servie.'
       : 'Service opérationnel. Données à jour selon le dernier contrôle réussi.',
     datesOfficielles: ctx.officialDates,
+    volumetrie: ctx.counts,
+  };
+}
+
+export function buildQualiteReport(ctx: ActiveContext) {
+  type RawSource = {
+    sourceId?: string;
+    filename?: string;
+    encoding?: string;
+    officialDate?: string | null;
+    readLines?: number;
+    parsedRows?: number;
+    emptyLines?: number;
+    duplicateLines?: number;
+    rejectedLines?: number;
+  };
+  type RawAnomaly = {
+    severity?: 'documented' | 'warning' | 'blocking';
+    sourceId?: string;
+    code?: string;
+    count?: number;
+    message?: string;
+  };
+
+  let rawSources: RawSource[] = [];
+  if (ctx.manifestJson) {
+    try {
+      const m = JSON.parse(ctx.manifestJson) as { sources?: RawSource[] };
+      rawSources = m.sources ?? [];
+    } catch {
+      rawSources = [];
+    }
+  }
+
+  let rawAnomalies: RawAnomaly[] = [];
+  if (ctx.anomaliesJson) {
+    try {
+      const parsed = JSON.parse(ctx.anomaliesJson) as RawAnomaly[];
+      if (Array.isArray(parsed)) rawAnomalies = parsed;
+    } catch {
+      rawAnomalies = [];
+    }
+  }
+
+  const fichiers = rawSources.map((s) => ({
+    sourceId: String(s.sourceId ?? ''),
+    fichier: String(s.filename ?? ''),
+    encodage: String(s.encoding ?? 'utf-8'),
+    dateOfficielle: s.officialDate ?? null,
+    lignesLues: Number(s.readLines ?? 0),
+    lignesPubliees: Number(s.parsedRows ?? 0),
+    lignesVides: Number(s.emptyLines ?? 0),
+    doublonsDedupliques: Number(s.duplicateLines ?? 0),
+    lignesRejetees: Number(s.rejectedLines ?? 0),
+  }));
+
+  const anomalies = rawAnomalies.map((a) => ({
+    severite: (a.severity === 'warning' || a.severity === 'blocking' ? a.severity : 'documented') as 'documented' | 'warning' | 'blocking',
+    sourceId: String(a.sourceId ?? ''),
+    code: String(a.code ?? ''),
+    compteur: typeof a.count === 'number' ? a.count : null,
+    message: String(a.message ?? ''),
+  }));
+
+  const lignesLues = fichiers.reduce((acc, f) => acc + f.lignesLues, 0);
+  const lignesPubliees = fichiers.reduce((acc, f) => acc + f.lignesPubliees, 0);
+  const lignesVides = fichiers.reduce((acc, f) => acc + f.lignesVides, 0);
+  const doublonsDedupliques = fichiers.reduce((acc, f) => acc + f.doublonsDedupliques, 0);
+  const lignesRejetees = fichiers.reduce((acc, f) => acc + f.lignesRejetees, 0);
+  const anomaliesDocumentees = anomalies.filter((a) => a.severite === 'documented').length;
+  const avertissements = anomalies.filter((a) => a.severite === 'warning' || a.severite === 'blocking').length;
+
+  return {
+    version: ctx.activeRev,
+    parserVersion: ctx.parserVersion,
+    statutValidation: avertissements > 0 ? ('avertissement' as const) : ('ok' as const),
+    resume: {
+      nbFichiersSources: fichiers.length,
+      lignesLues,
+      lignesPubliees,
+      lignesVides,
+      doublonsDedupliques,
+      lignesRejetees,
+      anomaliesDocumentees,
+      avertissements,
+    },
+    fichiers,
+    anomalies,
     volumetrie: ctx.counts,
   };
 }

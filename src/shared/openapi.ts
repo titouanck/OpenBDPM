@@ -275,6 +275,17 @@ export function buildOpenApiSpec(serverUrl: string): Record<string, unknown> {
           responses: { '200': { description: 'Dates officielles, empreintes SHA-256 et compteurs par fichier.' } },
         },
       },
+      '/v1/qualite': {
+        get: {
+          tags: ['Exploitation & Exports'],
+          summary: 'Rapport de qualité et d’intégrité des données BDPM',
+          description: 'Expose le bilan de validation de la révision active (lignes lues, publiées, vides, doublons dédupliqués, lignes rejetées par fichier) ainsi que les anomalies connues et documentées de la source officielle (CIS orphelins, dossiers HAS sans évaluation, etc.). Mis en cache par révision.',
+          responses: {
+            '200': { description: 'Rapport de qualité structuré de la révision active.' },
+            ...standardErrorResponses(),
+          },
+        },
+      },
       '/v1/changements': {
         get: {
           tags: ['Exploitation & Exports'],

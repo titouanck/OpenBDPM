@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BDPM_SOURCES, catalogR2Key } from '../../src/shared/constants.js';
 import { normalizeText } from '../../src/shared/normalize.js';
+import { qualiteResponseSchema } from '../../src/shared/schemas.js';
 import { runSync } from '../../src/sync/engine.js';
 import { checkD1UsageGuard, setServiceGuard } from '../../src/sync/guard.js';
 import app, { buildCanonicalCacheKey, resetWorkerStateForTests } from '../../src/worker/index.js';
@@ -381,5 +382,40 @@ describe('D1 cost hardening (V1.1)', () => {
     const second = await app.request('/v1/export?format=sqlite', { headers: { 'If-None-Match': etag! } }, env);
     expect(second.status).toBe(304);
     expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  it('exposes /v1/qualite with schema validation, cache headers, OpenAPI entry and degraded_readonly availability', async () => {
+    writeFixture(rawDir, {
+      'HAS_LiensPageCT_bdpm.txt': 'CT-1000\thttps://www.has-sante.fr/jcms/p_1000\nCT-ORPHELIN\thttps://www.has-sante.fr/jcms/p_9999\n',
+      'CIS_CPD_bdpm.txt': '60234100\tsans ordonnance\n\n',
+      'CIS_CIP_Dispo_Spec.txt': [
+        '62000002\t\t1\tRupture de stock\t10/12/2026\t12/12/2026\t\thttps://ansm.sante.fr/rupture',
+        '62000002\t\t1\tRupture de stock\t10/12/2026\t12/12/2026\t\thttps://ansm.sante.fr/rupture',
+      ].join('\n') + '\n',
+    });
+    const db = createTestDb(sqlitePath);
+    await runSync({ mode: 'replay', db, storage, localRawDir: rawDir, allowSmallFixture: true });
+    await setServiceGuard(db, { mode: 'degraded_readonly', reason: 'Test protection' });
+    db.close();
+
+    const env = makeWorkerEnv(sqlitePath, storage, {
+      CACHE_TTL_SECONDS: '300',
+      EDGE_CACHE_TTL_SECONDS: '86400',
+    });
+    const res = await app.request('/v1/qualite', {}, env);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toContain('s-maxage=86400');
+    const parsed = qualiteResponseSchema.parse(await res.json());
+    expect(parsed.data.resume.nbFichiersSources).toBe(11);
+    expect(parsed.data.fichiers).toHaveLength(11);
+    expect(parsed.data.resume.doublonsDedupliques).toBe(1);
+    expect(parsed.data.resume.lignesVides).toBe(1);
+    const codes = new Set(parsed.data.anomalies.map((a) => a.code));
+    expect(codes.has('DUPLICATE_LINES')).toBe(true);
+    expect(codes.has('EMPTY_LINES')).toBe(true);
+    expect(codes.has('ORPHAN_HAS_DOSSIERS')).toBe(true);
+
+    const oa = await (await app.request('/openapi.json', {}, env)).json() as { paths: Record<string, unknown> };
+    expect(Object.keys(oa.paths)).toContain('/v1/qualite');
   });
 });

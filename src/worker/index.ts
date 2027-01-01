@@ -25,6 +25,7 @@ import type {
 import { clearCatalogCache, loadCatalog } from './catalogs.js';
 import {
   buildMeta,
+  buildQualiteReport,
   clearActiveContextCache,
   computeServiceStatus,
   getFullMedicamentFiche,
@@ -379,6 +380,19 @@ app.get('/v1/sources', async (c) => {
   return c.json({
     data: sources,
     meta: buildMeta(ctx),
+  });
+});
+
+// === Qualité & intégrité des données BDPM (mis en cache par révision) ===
+app.get('/v1/qualite', async (c) => {
+  const active = await requireActiveRev(c);
+  if ('error' in active) return c.json(active.error.body, active.error.status);
+
+  return withEdgeCache(c, active.ctx, active.rev, {}, { protectedWhenDegraded: false }, async () => {
+    return c.json({
+      data: buildQualiteReport(active.ctx),
+      meta: buildMeta(active.ctx),
+    });
   });
 });
 

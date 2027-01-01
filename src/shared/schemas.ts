@@ -236,3 +236,45 @@ export const statusResponseSchema = z.object({
   }),
   meta: apiMetaSchema,
 });
+
+export const qualiteResponseSchema = z.object({
+  data: z.object({
+    version: z.number().int().nullable(),
+    parserVersion: z.string().nullable(),
+    statutValidation: z.enum(['ok', 'avertissement']),
+    resume: z.object({
+      nbFichiersSources: z.number().int(),
+      lignesLues: z.number().int(),
+      lignesPubliees: z.number().int(),
+      lignesVides: z.number().int(),
+      doublonsDedupliques: z.number().int(),
+      lignesRejetees: z.number().int(),
+      anomaliesDocumentees: z.number().int(),
+      avertissements: z.number().int(),
+    }),
+    fichiers: z.array(
+      z.object({
+        sourceId: z.string(),
+        fichier: z.string(),
+        encodage: z.string(),
+        dateOfficielle: z.string().nullable(),
+        lignesLues: z.number().int(),
+        lignesPubliees: z.number().int(),
+        lignesVides: z.number().int(),
+        doublonsDedupliques: z.number().int(),
+        lignesRejetees: z.number().int(),
+      })
+    ),
+    anomalies: z.array(
+      z.object({
+        severite: z.enum(['documented', 'warning', 'blocking']),
+        sourceId: z.string(),
+        code: z.string(),
+        compteur: z.number().int().nullable(),
+        message: z.string(),
+      })
+    ),
+    volumetrie: z.record(z.string(), z.number().int()).nullable(),
+  }),
+  meta: apiMetaSchema,
+});
