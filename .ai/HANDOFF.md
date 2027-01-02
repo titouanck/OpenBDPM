@@ -1,5 +1,5 @@
-# OpenBDPM — passation du 01/01/2027 (en production)
-- **En ligne** `https://openbdpm.korch.app` — Worker `0ee8d6cb-80ab-419b-a89b-c87ca462d892`, D1 **rév. 4** (`parser_version: 1.1.0`, `previous_rev: 3`). Poussé sur `origin/main` (dépôt public).
+# OpenBDPM — passation du 02/01/2027 (en production)
+- **En ligne** `https://openbdpm.korch.app` — Worker `8509646d-622a-4bbd-8048-18a57379954b`, D1 **rév. 4** (`parser_version: 1.1.0`, `previous_rev: 3`). Poussé sur `origin/main` (dépôt public).
 - **Monitoring externe Scaleway (0 €)** : Function privée `openbdpm-monitoring/uptime-check` (`fr-par`, Node 24, `de2c12ce-7303-484d-a2c9-c9128711c52b`), cron `*/5 * * * *` (`080eb8f0-8202-45a9-88ff-4ed746147c94`). Workflow GitHub Actions supprimé.
 - **Alertes e-mail** : Mailjet (`noreply@korch.app` → `alerts@korch.app`, règle Cloudflare Email Routing `9bef95b3…` vers `chevrier.titouan@gmail.com`). Alerte après 2 échecs consécutifs + e-mail `[RÉTABLI]`, fallback si D1 injoignable (cooldown 30 min). Test d’envoi OK.
 - **Migration D1 `0004_uptime_checks.sql`** appliquée (2,27 ms) : tables `uptime_checks` (rétention 35 j) et `uptime_alert_state`.
